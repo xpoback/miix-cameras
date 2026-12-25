@@ -53,12 +53,11 @@ One camera can be open at a time. A second program gets "Device or resource busy
 
 ## Starting from an empty tablet
 
-1. The tablet's firmware is a 32-bit UEFI with a 64-bit processor. The Debian stick (amd64) therefore needs the file `EFI/boot/bootia32.efi`, and the installed system needs the package `grub-efi-ia32`.
+1. The tablet's firmware is a 32-bit UEFI with a 64-bit processor. It starts `EFI/boot/bootia32.efi` only. Debian 12's 64-bit (amd64) images contain that file, and the installer chooses the matching boot program `grub-efi-ia32`. Use a USB stick in the keyboard's port.
 2. Install **Debian 12 "bookworm"**. If it is no longer on the normal servers, take the installer from <https://cdimage.debian.org/cdimage/archive/> and set `http://archive.debian.org/debian` as the package source.
 3. Turn Secure Boot off in the firmware settings. The kernel refuses these drivers otherwise, because they are not signed.
 4. Packages for the rest of the hardware: `firmware-realtek` (Wi-Fi, Bluetooth), `firmware-intel-sound` (speakers), `iio-sensor-proxy` (rotation), from the sections `main` and `non-free-firmware`.
 5. Follow "Make it work" above.
-6. Automatic rotation of screen and touch is a separate project, `miix-rotate`.
 
 ## A newer Debian or another Linux
 
@@ -77,6 +76,12 @@ The drivers in `src/` build for 6.1 kernels only. Two ways on a newer system:
 | "Device or resource busy" | Find the program that holds the camera: `sudo fuser -v /dev/video0 /dev/video1` |
 
 Remove everything: `sudo apt remove miix300-cameras`, then restart.
+
+## More for this tablet
+
+- [lenovo-miix-300-linux](https://github.com/xpoback/lenovo-miix-300-linux): the guide, what works and what does not
+- [miix-rotate](https://github.com/xpoback/miix-rotate): screen, touch and automatic rotation
+- [miix-wifi](https://github.com/xpoback/miix-wifi): keeps the Wi-Fi connected
 
 ## What is in this folder
 
