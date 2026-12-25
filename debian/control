@@ -1,0 +1,11 @@
+Package: miix300-cameras
+Version: 1.1
+Architecture: all
+Section: kernel
+Priority: optional
+Maintainer: miix300-cameras maintainers <maintainers@miix300-cameras.invalid>
+Depends: dkms (>= 3.0), linux-headers-amd64, v4l-utils, ffmpeg, kmod
+Description: Camera drivers for the Lenovo Miix 300-10IBY
+ Both built-in cameras on Debian 12 with its 6.1 kernel: driver sources that
+ dkms builds for every installed 6.1 kernel, the camera processor's firmware
+ and the command miix-camera.

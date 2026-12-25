@@ -1,0 +1,64 @@
+#!/bin/sh
+# Usage: miix-camera check                                     finds out why a camera does not work
+#        miix-camera show front|back                           live picture in a window, close with q
+#        miix-camera record front|back FILE.mp4 [SECONDS]      video without sound, 1280x720, 6 seconds unless given
+#        miix-camera photo front|back FILE.png                 one picture, 1280x720
+#        miix-camera rate front|back [WIDTHxHEIGHT]            frame rate, 1280x720 unless given
+# Tools and drivers for the cameras of the Lenovo Miix 300-10IBY
+FW=intel/ipu/shisp_2400b0_v21.bin
+
+usage() { echo Usage: >&2; sed -n '2,6s/^# *\(Usage: \)\{0,1\}/  /p' "$0" >&2; exit 2; }
+
+device() {
+	case $1 in front) N="Front Camera";; back) N="Back Camera";; *) usage;; esac
+	for v in /sys/class/video4linux/video*; do
+		[ "$(cat "$v/name" 2>/dev/null)" = "$N" ] && { echo "/dev/${v##*/}"; return; }
+	done
+	echo "miix-camera: no $N found, run: miix-camera check" >&2; exit 1
+}
+
+ok() { echo "ok      $1"; }
+bad() { echo "PROBLEM $1"; [ -z "$2" ] || echo "        $2"; BAD=1; }
+
+check() {
+	BAD=; K=$(uname -r); PATH=$PATH:/usr/sbin:/sbin
+	M=$(cat /sys/class/dmi/id/product_version 2>/dev/null)
+	case $M in *"MIIX 300"*) ok "tablet: $M";; *) bad "tablet: ${M:-unknown}" "The drivers are made for the Lenovo MIIX 300-10IBY.";; esac
+	if modinfo atomisp intel-gfx-isp ov5648 hm2056 >/dev/null 2>&1; then ok "drivers are installed for kernel $K"
+	else
+		H="They build for Debian 12's kernel 6.1 only. Choose a 6.1 kernel in the start menu, or see kernel-6.18/ in the source folder."
+		[ "${K#6.1.}" = "$K" ] || H="Run: sudo apt install linux-headers-$K && sudo dkms autoinstall"
+		bad "no drivers for kernel $K" "$H"
+	fi
+	if [ -e /lib/firmware/updates/$FW ] || [ -e /lib/firmware/$FW ]; then ok "firmware file"; else bad "no firmware file $FW" "Reinstall the package miix300-cameras."; fi
+	for m in intel_gfx_isp atomisp ov5648 hm2056; do
+		[ -d /sys/module/$m ] && ok "driver $m is loaded" || bad "driver $m is not loaded" "Run: sudo modprobe $m   and look at: sudo dmesg | tail"
+	done
+	for c in front back; do
+		D=$(device $c 2>/dev/null) || { bad "$c camera does not exist" "Restart the tablet. If it stays away, look at: sudo dmesg | grep -iE 'atomisp|isp|hm2056|ov5648'"; continue; }
+		O=$(timeout -s INT 6 v4l2-ctl -d "$D" --set-fmt-video=width=1280,height=720,pixelformat=NV12 --stream-mmap=4 --stream-count=10 --stream-to=/dev/null --verbose 2>&1)
+		n=$(echo "$O" | grep -c "cap dqbuf")
+		if [ "$n" -ge 10 ]; then ok "$c camera $D delivers pictures"
+		elif echo "$O" | grep -q "resource busy"; then bad "$c camera $D is in use" "Close the program that shows a camera. Only one camera can run at a time."
+		elif echo "$O" | grep -q "Permission denied"; then bad "$c camera $D: no permission" "Run: sudo adduser $(id -un) video   then log out and in."
+		else bad "$c camera $D delivers $n of 10 pictures" "$(echo "$O" | grep -iE "fail|error" | head -1)"; fi
+	done
+	[ -z "$BAD" ]
+}
+
+[ $# -gt 0 ] || usage
+CMD=$1; shift
+case $CMD in
+check) [ $# -eq 0 ] || usage; check;;
+show) [ $# -eq 1 ] || usage; D=$(device "$1") || exit $?
+	exec ffplay -v error -window_title "$1 camera" -f v4l2 -input_format nv12 -video_size 1280x720 -i "$D";;
+record) [ $# -eq 2 ] || [ $# -eq 3 ] || usage; D=$(device "$1") || exit $?
+	exec ffmpeg -nostdin -v error -y -f v4l2 -input_format nv12 -video_size 1280x720 -i "$D" -t "${3:-6}" -fps_mode vfr -c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p "$2";;
+photo) [ $# -eq 2 ] || usage; D=$(device "$1") || exit $?
+	# The first second is for exposure and white balance.
+	exec ffmpeg -nostdin -v error -y -f v4l2 -input_format nv12 -video_size 1280x720 -i "$D" -ss 1 -frames:v 1 -update 1 "$2";;
+rate) [ $# -eq 1 ] || [ $# -eq 2 ] || usage; D=$(device "$1") || exit $?; Z=${2:-1280x720}
+	timeout -s INT 5 v4l2-ctl -d "$D" --set-fmt-video=width="${Z%x*}",height="${Z#*x}",pixelformat=NV12 --stream-mmap=4 --stream-to=/dev/null --verbose 2>&1 |
+		sed -n 's/.*delta: *\([0-9.]*\) ms.*/\1/p' | awk -v z="$Z" '{t+=$1} t>1000{n++; s+=$1} END{if(!n){print z ": no pictures"; exit 1} printf "%s: %.1f pictures per second\n", z, n*1000/s}';;
+*) usage;;
+esac

@@ -1,0 +1,4217 @@
+diff --git a/drivers/gpu/drm/i915/Makefile b/drivers/gpu/drm/i915/Makefile
+index b915753..20e6965 100644
+--- a/drivers/gpu/drm/i915/Makefile
++++ b/drivers/gpu/drm/i915/Makefile
+@@ -274,6 +274,7 @@ i915-y += \
+ 	display/intel_hotplug.o \
+ 	display/intel_hotplug_irq.o \
+ 	display/intel_hti.o \
++	display/intel_isp_bridge.o \
+ 	display/intel_link_bw.o \
+ 	display/intel_load_detect.o \
+ 	display/intel_lpe_audio.o \
+diff --git a/drivers/gpu/drm/i915/display/intel_display_core.h b/drivers/gpu/drm/i915/display/intel_display_core.h
+index 800a30b..727504a 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_core.h
++++ b/drivers/gpu/drm/i915/display/intel_display_core.h
+@@ -584,6 +584,14 @@ struct intel_display {
+ 
+ 	/* Grouping using named structs. Keep sorted. */
+ 	struct drm_dp_tunnel_mgr *dp_tunnel_mgr;
++	/* ISP that firmware made a function of the graphics device */
++	struct {
++		struct platform_device *platdev;
++		struct ref_tracker *wakeref;
++		int irq;
++		bool irq_enabled; /* protected by irq.lock */
++	} isp;
++
+ 	struct intel_audio audio;
+ 	struct intel_dpll_global dpll;
+ 	struct intel_fbc *fbc[I915_MAX_FBCS];
+diff --git a/drivers/gpu/drm/i915/display/intel_display_driver.c b/drivers/gpu/drm/i915/display/intel_display_driver.c
+index cf1c144..088af60 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_driver.c
++++ b/drivers/gpu/drm/i915/display/intel_display_driver.c
+@@ -49,6 +49,7 @@
+ #include "intel_gmbus.h"
+ #include "intel_hdcp.h"
+ #include "intel_hotplug.h"
++#include "intel_isp_bridge.h"
+ #include "intel_hti.h"
+ #include "intel_modeset_lock.h"
+ #include "intel_modeset_setup.h"
+@@ -579,6 +580,8 @@ void intel_display_driver_register(struct intel_display *display)
+ 
+ 	intel_audio_register(display);
+ 
++	intel_isp_bridge_init(display);
++
+ 	intel_display_debugfs_register(display);
+ 
+ 	/*
+@@ -684,6 +687,8 @@ void intel_display_driver_unregister(struct intel_display *display)
+ 
+ 	intel_display_driver_disable_user_access(display);
+ 
++	intel_isp_bridge_teardown(display);
++
+ 	intel_audio_deinit(display);
+ 
+ 	drm_atomic_helper_shutdown(display->drm);
+diff --git a/drivers/gpu/drm/i915/display/intel_display_irq.c b/drivers/gpu/drm/i915/display/intel_display_irq.c
+index 21b2a19..8d7a8af 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_irq.c
++++ b/drivers/gpu/drm/i915/display/intel_display_irq.c
+@@ -1981,9 +1981,37 @@ static void _vlv_display_irq_postinstall(struct intel_display *display)
+ 
+ 	dev_priv->irq_mask = ~enable_mask;
+ 
++	/*
++	 * The interrupt handler saves and restores IER without a lock, so the
++	 * ISP bit stays set there and IMR alone switches the interrupt.
++	 */
++	if (display->platform.valleyview) {
++		enable_mask |= I915_ISP_INTERRUPT;
++		if (display->isp.irq_enabled)
++			dev_priv->irq_mask &= ~I915_ISP_INTERRUPT;
++	}
++
+ 	intel_display_irq_regs_init(display, VLV_IRQ_REGS, dev_priv->irq_mask, enable_mask);
+ }
+ 
++void vlv_isp_irq_enable(struct intel_display *display, bool enable)
++{
++	struct drm_i915_private *dev_priv = to_i915(display->drm);
++	unsigned long flags;
++
++	spin_lock_irqsave(&display->irq.lock, flags);
++	display->isp.irq_enabled = enable;
++	if (display->irq.vlv_display_irqs_enabled && intel_irqs_enabled(dev_priv)) {
++		if (enable)
++			dev_priv->irq_mask &= ~I915_ISP_INTERRUPT;
++		else
++			dev_priv->irq_mask |= I915_ISP_INTERRUPT;
++		intel_de_write(display, VLV_IMR, dev_priv->irq_mask);
++		intel_de_posting_read(display, VLV_IMR);
++	}
++	spin_unlock_irqrestore(&display->irq.lock, flags);
++}
++
+ void vlv_display_irq_postinstall(struct intel_display *display)
+ {
+ 	spin_lock_irq(&display->irq.lock);
+diff --git a/drivers/gpu/drm/i915/display/intel_display_irq.h b/drivers/gpu/drm/i915/display/intel_display_irq.h
+index c66db38..de8f223 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_irq.h
++++ b/drivers/gpu/drm/i915/display/intel_display_irq.h
+@@ -64,6 +64,7 @@ void gen11_display_irq_reset(struct intel_display *display);
+ void i915_display_irq_postinstall(struct intel_display *display);
+ void i965_display_irq_postinstall(struct intel_display *display);
+ void vlv_display_irq_postinstall(struct intel_display *display);
++void vlv_isp_irq_enable(struct intel_display *display, bool enable);
+ void ilk_de_irq_postinstall(struct intel_display *display);
+ void gen8_de_irq_postinstall(struct intel_display *display);
+ void gen11_de_irq_postinstall(struct intel_display *display);
+diff --git a/drivers/gpu/drm/i915/display/intel_isp_bridge.c b/drivers/gpu/drm/i915/display/intel_isp_bridge.c
+new file mode 100644
+index 0000000..bce5b6c
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/intel_isp_bridge.c
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Bridge between i915 and atomisp.
++ *
++ * On Bay Trail, firmware can hide the image signal processor from the PCI bus
++ * and describe it as an ACPI child of the graphics device. Its interrupt then
++ * arrives as a bit of the display interrupt register. This creates a platform
++ * device with the memory window and a forwarded interrupt for atomisp.
++ */
++
++#include <linux/acpi.h>
++#include <linux/irq.h>
++#include <linux/irqdesc.h>
++#include <linux/pci.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++
++#include <drm/drm_print.h>
++#include <drm/intel/intel_isp.h>
++
++#include "intel_display_core.h"
++#include "intel_display_irq.h"
++#include "intel_display_power.h"
++#include "intel_display_types.h"
++#include "intel_isp_bridge.h"
++
++#define VLV_ISP_ADR	0x0f38
++
++static void isp_set_display_power(struct intel_display *display, bool on)
++{
++	if (on) {
++		display->isp.wakeref =
++			intel_display_power_get(display, POWER_DOMAIN_DISPLAY_CORE);
++	} else {
++		intel_display_power_put(display, POWER_DOMAIN_DISPLAY_CORE,
++					display->isp.wakeref);
++		display->isp.wakeref = NULL;
++	}
++}
++
++static void isp_irq_unmask(struct irq_data *d)
++{
++	vlv_isp_irq_enable(irq_data_get_irq_chip_data(d), true);
++}
++
++static void isp_irq_mask(struct irq_data *d)
++{
++	vlv_isp_irq_enable(irq_data_get_irq_chip_data(d), false);
++}
++
++static const struct irq_chip isp_irqchip = {
++	.name = "intel-gfx-isp",
++	.irq_mask = isp_irq_mask,
++	.irq_unmask = isp_irq_unmask,
++};
++
++static int isp_get_window(struct intel_display *display, struct resource *res)
++{
++	struct acpi_device *gfx = ACPI_COMPANION(display->drm->dev);
++	struct resource_entry *entry;
++	struct acpi_device *adev;
++	LIST_HEAD(list);
++	int ret;
++
++	if (!gfx)
++		return -ENODEV;
++
++	adev = acpi_find_child_device(gfx, VLV_ISP_ADR, false);
++	if (!adev)
++		return -ENODEV;
++
++	ret = acpi_dev_get_memory_resources(adev, &list);
++	if (ret < 0)
++		return ret;
++
++	ret = -ENODEV;
++	entry = list_first_entry_or_null(&list, struct resource_entry, node);
++	if (entry) {
++		*res = DEFINE_RES_MEM(entry->res->start, resource_size(entry->res));
++		ret = 0;
++	}
++	acpi_dev_free_resource_list(&list);
++	return ret;
++}
++
++void intel_isp_bridge_init(struct intel_display *display)
++{
++	static const struct pci_device_id isp_ids[] = {
++		{ PCI_VDEVICE(INTEL, VLV_ISP_ADR) },
++		{}
++	};
++	struct intel_isp_pdata pdata = {
++		.display = display,
++		.set_display_power = isp_set_display_power,
++	};
++	struct platform_device_info pinfo = {
++		.parent = display->drm->dev,
++		.name = INTEL_ISP_DEV_NAME,
++		.id = PLATFORM_DEVID_NONE,
++		.data = &pdata,
++		.size_data = sizeof(pdata),
++		.dma_mask = DMA_BIT_MASK(32),
++	};
++	struct platform_device *platdev;
++	struct resource res[2];
++	int irq;
++
++	if (!display->platform.valleyview || pci_dev_present(isp_ids))
++		return;
++
++	if (isp_get_window(display, &res[0]))
++		return;
++
++	irq = irq_alloc_desc(0);
++	if (irq < 0) {
++		drm_err(display->drm, "No interrupt descriptor for the ISP: %d\n", irq);
++		return;
++	}
++
++	irq_set_chip_data(irq, display);
++	irq_set_chip_and_handler_name(irq, &isp_irqchip, handle_simple_irq, "isp");
++	/* Unmasking happens when atomisp requests the interrupt. */
++	irq_clear_status_flags(irq, IRQ_NOREQUEST);
++
++	res[1] = DEFINE_RES_IRQ(irq);
++	pinfo.res = res;
++	pinfo.num_res = ARRAY_SIZE(res);
++
++	platdev = platform_device_register_full(&pinfo);
++	if (IS_ERR(platdev)) {
++		drm_err(display->drm, "Failed to create the ISP device: %pe\n", platdev);
++		irq_free_desc(irq);
++		return;
++	}
++
++	display->isp.irq = irq;
++	display->isp.platdev = platdev;
++	drm_info(display->drm, "ISP window %pR handed to %s\n", &res[0], dev_name(&platdev->dev));
++}
++
++void intel_isp_bridge_teardown(struct intel_display *display)
++{
++	if (!display->isp.platdev)
++		return;
++
++	platform_device_unregister(display->isp.platdev);
++	display->isp.platdev = NULL;
++	irq_free_desc(display->isp.irq);
++}
++
++void intel_isp_bridge_irq_handler(struct intel_display *display)
++{
++	if (display->isp.platdev)
++		generic_handle_irq_safe(display->isp.irq);
++}
+diff --git a/drivers/gpu/drm/i915/display/intel_isp_bridge.h b/drivers/gpu/drm/i915/display/intel_isp_bridge.h
+new file mode 100644
+index 0000000..fd967b8
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/intel_isp_bridge.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef __INTEL_ISP_BRIDGE_H__
++#define __INTEL_ISP_BRIDGE_H__
++
++struct intel_display;
++
++#ifdef I915
++void intel_isp_bridge_init(struct intel_display *display);
++void intel_isp_bridge_teardown(struct intel_display *display);
++void intel_isp_bridge_irq_handler(struct intel_display *display);
++#else
++static inline void intel_isp_bridge_init(struct intel_display *display)
++{
++}
++static inline void intel_isp_bridge_teardown(struct intel_display *display)
++{
++}
++static inline void intel_isp_bridge_irq_handler(struct intel_display *display)
++{
++}
++#endif
++
++#endif /* __INTEL_ISP_BRIDGE_H__ */
+diff --git a/drivers/gpu/drm/i915/i915_irq.c b/drivers/gpu/drm/i915/i915_irq.c
+index 8d5da22..56df158 100644
+--- a/drivers/gpu/drm/i915/i915_irq.c
++++ b/drivers/gpu/drm/i915/i915_irq.c
+@@ -37,6 +37,7 @@
+ #include "display/intel_display_irq.h"
+ #include "display/intel_hotplug.h"
+ #include "display/intel_hotplug_irq.h"
++#include "display/intel_isp_bridge.h"
+ #include "display/intel_lpe_audio.h"
+ #include "display/intel_psr_regs.h"
+ 
+@@ -285,6 +286,16 @@ static irqreturn_t valleyview_irq_handler(int irq, void *arg)
+ 			   I915_LPE_PIPE_B_INTERRUPT))
+ 			intel_lpe_audio_irq_handler(display);
+ 
++		/*
++		 * IIR latches the rising edge. Clear it first, so that an
++		 * interrupt raised while atomisp runs is not lost.
++		 */
++		if (iir & I915_ISP_INTERRUPT) {
++			intel_uncore_write(&dev_priv->uncore, VLV_IIR, I915_ISP_INTERRUPT);
++			intel_isp_bridge_irq_handler(display);
++			iir &= ~I915_ISP_INTERRUPT;
++		}
++
+ 		/*
+ 		 * VLV_IIR is single buffered, and reflects the level
+ 		 * from PIPESTAT/PORT_HOTPLUG_STAT, hence clear it last.
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index cdd7ba5..57a38d6 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -137,6 +137,16 @@ config VIDEO_HI847
+           To compile this driver as a module, choose M here: the
+           module will be called hi847.
+ 
++config VIDEO_HM2056
++	tristate "Himax HM2056 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a Video4Linux2 sensor driver for the Himax HM2056
++	  2 megapixel camera sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called hm2056.
++
+ config VIDEO_IMX208
+ 	tristate "Sony IMX208 sensor support"
+ 	help
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 57cdd8d..13ff3bc 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -45,6 +45,7 @@ obj-$(CONFIG_VIDEO_GC2145) += gc2145.o
+ obj-$(CONFIG_VIDEO_HI556) += hi556.o
+ obj-$(CONFIG_VIDEO_HI846) += hi846.o
+ obj-$(CONFIG_VIDEO_HI847) += hi847.o
++obj-$(CONFIG_VIDEO_HM2056) += hm2056.o
+ obj-$(CONFIG_VIDEO_I2C) += video-i2c.o
+ obj-$(CONFIG_VIDEO_IMX208) += imx208.o
+ obj-$(CONFIG_VIDEO_IMX214) += imx214.o
+diff --git a/drivers/media/i2c/hm2056.c b/drivers/media/i2c/hm2056.c
+new file mode 100644
+index 0000000..d166eda
+--- /dev/null
++++ b/drivers/media/i2c/hm2056.c
+@@ -0,0 +1,1001 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Driver for the Himax HM2056 UXGA camera sensor
++ *
++ * The register settings are taken from the hm2056 driver in Intel's Android
++ * kernels, Copyright (c) 2013 Intel Corporation.
++ */
++
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define HM2056_NATIVE_WIDTH		1620
++#define HM2056_NATIVE_HEIGHT		1220
++#define HM2056_MCLK_FREQ		19200000
++
++/* The sensor has no address auto-increment, registers are accessed bytewise. */
++#define HM2056_REG_CHIP_ID_H		CCI_REG8(0x0001)
++#define HM2056_REG_CHIP_ID_L		CCI_REG8(0x0002)
++#define HM2056_CHIP_ID			0x2056
++#define HM2056_REG_STREAM		CCI_REG8(0x0005)
++#define HM2056_REG_READ_MODE		CCI_REG8(0x0006)
++#define HM2056_REG_VBLANK_H		CCI_REG8(0x0010)
++#define HM2056_REG_VBLANK_L		CCI_REG8(0x0011)
++#define HM2056_REG_EXPOSURE_H		CCI_REG8(0x0015)
++#define HM2056_REG_EXPOSURE_L		CCI_REG8(0x0016)
++#define HM2056_REG_ANALOGUE_GAIN	CCI_REG8(0x0018)
++#define HM2056_REG_DIGITAL_GAIN		CCI_REG8(0x001d)
++#define HM2056_REG_COMMAND_UPDATE	CCI_REG8(0x0100)
++#define HM2056_REG_AUTO_UPDATE		CCI_REG8(0x0101)
++/* White balance gains in use, 8.8 fixed point, low byte first */
++#define HM2056_REG_AWB_RED_L		CCI_REG8(0x032d)
++#define HM2056_REG_AWB_RED_H		CCI_REG8(0x032e)
++#define HM2056_REG_AWB_BLUE_L		CCI_REG8(0x0331)
++#define HM2056_REG_AWB_BLUE_H		CCI_REG8(0x0332)
++#define HM2056_REG_AUTO_CTRL		CCI_REG8(0x0380)
++#define HM2056_AUTO_CTRL_DEFAULT	0xfc
++#define HM2056_AUTO_CTRL_EXPOSURE	BIT(0)
++#define HM2056_AUTO_CTRL_WHITE_BALANCE	BIT(1)
++#define HM2056_REG_AUTO_EXPOSURE_MAX_H	CCI_REG8(0x038f)
++#define HM2056_REG_AUTO_EXPOSURE_MAX_L	CCI_REG8(0x0390)
++/* Step of the automatic exposure in lines */
++#define HM2056_REG_EXPOSURE_STEP_H	CCI_REG8(0x0540)
++#define HM2056_REG_EXPOSURE_STEP_L	CCI_REG8(0x0541)
++
++#define HM2056_VBLANK_MIN		2
++#define HM2056_VBLANK_MAX		0x3fff
++#define HM2056_EXPOSURE_MARGIN		4
++
++/* 1.0 in the digital gain register */
++#define HM2056_DIGITAL_GAIN_UNITY	64
++/* 1.0 in the white balance controls */
++#define HM2056_BALANCE_UNITY		1024
++
++struct hm2056_mode {
++	u32 width;
++	u32 height;
++	/* Rows read out, at least the height */
++	u32 rows;
++	u32 hts;
++	u32 vblank;
++	unsigned int link_freq;
++	const struct reg_sequence *regs;
++	unsigned int num_regs;
++};
++
++struct hm2056 {
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct regmap *regmap;
++	struct gpio_desc *reset;
++	struct gpio_desc *powerdown;
++	const struct hm2056_mode *mode;
++
++	struct v4l2_ctrl_handler handler;
++	/* Auto exposure cluster */
++	struct v4l2_ctrl *exposure_auto;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *analogue_gain;
++	struct v4l2_ctrl *digital_gain;
++	struct v4l2_ctrl *power_line_freq;
++	struct v4l2_ctrl *exposure_priority;
++	/* Auto white balance cluster */
++	struct v4l2_ctrl *white_balance_auto;
++	struct v4l2_ctrl *red_balance;
++	struct v4l2_ctrl *blue_balance;
++
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *pixel_rate;
++};
++
++/* Single lane, 8 bits per pixel, double data rate */
++static const s64 hm2056_link_freqs[] = {
++	153600000,
++	144000000,
++};
++
++#define HM2056_PIXEL_RATE(i)		(hm2056_link_freqs[i] / 4)
++
++static const struct reg_sequence hm2056_init_regs[] = {
++	{ 0x0022, 0x00 }, { 0x0020, 0x00 }, { 0x0025, 0x00 },
++	{ 0x0026, 0x85 }, { 0x0027, 0x03 }, { 0x0028, 0xc0 },
++	{ 0x002a, 0x2f }, { 0x002b, 0x04 }, { 0x002c, 0x0a },
++	{ 0x0004, 0x10 }, { 0x0006, 0x00 }, { 0x000d, 0x00 },
++	{ 0x000e, 0x00 }, { 0x000f, 0x00 }, { 0x0010, 0x00 },
++	{ 0x0011, 0x02 }, { 0x0012, 0x04 }, { 0x0013, 0x20 },
++	{ 0x0040, 0x20 }, { 0x0053, 0x0a }, { 0x0044, 0x06 },
++	{ 0x0046, 0xd8 }, { 0x004a, 0x0a }, { 0x004b, 0x72 },
++	{ 0x0075, 0x01 }, { 0x0070, 0x5f }, { 0x0071, 0xab },
++	{ 0x0072, 0x55 }, { 0x0073, 0x50 }, { 0x0077, 0x04 },
++	{ 0x0080, 0xc8 }, { 0x0082, 0xe2 }, { 0x0083, 0xf0 },
++	{ 0x0085, 0x11 }, { 0x0086, 0x02 }, { 0x0087, 0x80 },
++	{ 0x0088, 0x6c }, { 0x0089, 0x2e }, { 0x008a, 0x7d },
++	{ 0x008d, 0x20 }, { 0x0090, 0x00 }, { 0x0091, 0x10 },
++	{ 0x0092, 0x11 }, { 0x0093, 0x12 }, { 0x0094, 0x16 },
++	{ 0x0095, 0x08 }, { 0x0096, 0x00 }, { 0x0097, 0x10 },
++	{ 0x0098, 0x11 }, { 0x0099, 0x12 }, { 0x009a, 0x16 },
++	{ 0x009b, 0x34 }, { 0x00a0, 0x00 }, { 0x00a1, 0x04 },
++	{ 0x011f, 0xff }, { 0x0120, 0x13 }, { 0x0121, 0x01 },
++	{ 0x0122, 0x39 }, { 0x0123, 0xc2 }, { 0x0124, 0xce },
++	{ 0x0125, 0x20 }, { 0x0126, 0x50 }, { 0x0128, 0x1f },
++	{ 0x0132, 0x10 }, { 0x0136, 0x0a }, { 0x0131, 0xb8 },
++	{ 0x0140, 0x14 }, { 0x0141, 0x0a }, { 0x0142, 0x14 },
++	{ 0x0143, 0x0a }, { 0x0144, 0x00 }, { 0x0145, 0x00 },
++	{ 0x0146, 0x20 }, { 0x0147, 0x0a }, { 0x0148, 0x10 },
++	{ 0x0149, 0x0c }, { 0x014a, 0x80 }, { 0x014b, 0x80 },
++	{ 0x014c, 0x2e }, { 0x014d, 0x2e }, { 0x014e, 0x05 },
++	{ 0x014f, 0x05 }, { 0x0150, 0x0d }, { 0x0155, 0x00 },
++	{ 0x0156, 0x10 }, { 0x0157, 0x0a }, { 0x0158, 0x0a },
++	{ 0x0159, 0x0a }, { 0x015a, 0x05 }, { 0x015b, 0x05 },
++	{ 0x015c, 0x05 }, { 0x015d, 0x05 }, { 0x015e, 0x08 },
++	{ 0x015f, 0xff }, { 0x0160, 0x50 }, { 0x0161, 0x20 },
++	{ 0x0162, 0x14 }, { 0x0163, 0x0a }, { 0x0164, 0x10 },
++	{ 0x0165, 0x08 }, { 0x0166, 0x0a }, { 0x018c, 0x24 },
++	{ 0x018d, 0x04 }, { 0x018e, 0x00 }, { 0x018f, 0x11 },
++	{ 0x0190, 0x87 }, { 0x0191, 0x47 }, { 0x0192, 0x48 },
++	{ 0x0193, 0x64 }, { 0x0194, 0x32 }, { 0x0195, 0xc8 },
++	{ 0x0196, 0x96 }, { 0x0197, 0x64 }, { 0x0198, 0x32 },
++	{ 0x0199, 0x14 }, { 0x019a, 0x20 }, { 0x019b, 0x14 },
++	{ 0x01ba, 0x10 }, { 0x01bb, 0x04 }, { 0x01d8, 0x40 },
++	{ 0x01de, 0x60 }, { 0x01e4, 0x04 }, { 0x01e5, 0x04 },
++	{ 0x01e6, 0x04 }, { 0x01f2, 0x0c }, { 0x01f3, 0x14 },
++	{ 0x01f8, 0x04 }, { 0x01f9, 0x0c }, { 0x01fe, 0x02 },
++	{ 0x01ff, 0x04 }, { 0x0380, 0xfc }, { 0x0381, 0x4a },
++	{ 0x0382, 0x36 }, { 0x038a, 0x40 }, { 0x038b, 0x08 },
++	{ 0x038c, 0xc1 }, { 0x038e, 0x40 }, { 0x038f, 0x09 },
++	{ 0x0390, 0xd0 }, { 0x0391, 0x05 }, { 0x0393, 0x80 },
++	{ 0x0395, 0x21 }, { 0x0420, 0x84 }, { 0x0421, 0x00 },
++	{ 0x0422, 0x00 }, { 0x0423, 0x83 }, { 0x0466, 0x14 },
++	{ 0x0460, 0x01 }, { 0x0461, 0xff }, { 0x0462, 0xff },
++	{ 0x0478, 0x01 }, { 0x047a, 0x00 }, { 0x047b, 0x00 },
++	{ 0x0540, 0x00 }, { 0x0541, 0x9d }, { 0x0542, 0x00 },
++	{ 0x0543, 0xbc }, { 0x05e4, 0x00 }, { 0x05e5, 0x00 },
++	{ 0x05e6, 0x53 }, { 0x05e7, 0x06 }, { 0x0698, 0x00 },
++	{ 0x0699, 0x00 }, { 0x0b20, 0xae }, { 0x007c, 0x09 },
++	{ 0x0078, 0x80 }, { 0x007d, 0x3e }, { 0x0b02, 0x01 },
++	{ 0x0b03, 0x03 }, { 0x0b04, 0x01 }, { 0x0b05, 0x08 },
++	{ 0x0b06, 0x02 }, { 0x0b07, 0x28 }, { 0x0b0e, 0x0b },
++	{ 0x0b0f, 0x04 }, { 0x0b22, 0x02 }, { 0x0b39, 0x03 },
++	{ 0x0b11, 0x7f }, { 0x0b12, 0x7f }, { 0x0b17, 0xe0 },
++	{ 0x0b22, 0x02 }, { 0x0b30, 0x0f }, { 0x0b31, 0x02 },
++	{ 0x0b32, 0x00 }, { 0x0b33, 0x00 }, { 0x0b35, 0x00 },
++	{ 0x0b36, 0x00 }, { 0x0b37, 0x00 }, { 0x0b38, 0x00 },
++	{ 0x0b39, 0x03 }, { 0x0b3a, 0x00 }, { 0x0b3b, 0x12 },
++	{ 0x0b3f, 0x01 }, { 0x0024, 0x40 },
++};
++
++static const struct reg_sequence hm2056_1616x1216_regs[] = {
++	{ 0x0024, 0x00 }, { 0x0006, 0x00 }, { 0x000d, 0x00 },
++	{ 0x000e, 0x00 }, { 0x0012, 0x04 }, { 0x0013, 0x00 },
++	{ 0x002a, 0x2f }, { 0x0071, 0xab }, { 0x0074, 0x13 },
++	{ 0x0082, 0xe2 }, { 0x0131, 0xb8 }, { 0x0144, 0x00 },
++	{ 0x0190, 0x87 }, { 0x0192, 0x48 }, { 0x05e4, 0x02 },
++	{ 0x05e5, 0x00 }, { 0x05e6, 0x51 }, { 0x05e7, 0x06 },
++	{ 0x05e8, 0x02 }, { 0x05e9, 0x00 }, { 0x05ea, 0xc1 },
++	{ 0x05eb, 0x04 }, { 0x0024, 0x40 },
++};
++
++static const struct reg_sequence hm2056_1296x736_regs[] = {
++	{ 0x0024, 0x00 }, { 0x0006, 0x04 }, { 0x000d, 0x00 },
++	{ 0x000e, 0x00 }, { 0x0012, 0x08 }, { 0x0013, 0x00 },
++	{ 0x002a, 0x2f }, { 0x0071, 0x99 }, { 0x0074, 0x13 },
++	{ 0x0082, 0xe2 }, { 0x0131, 0xb8 }, { 0x0144, 0x00 },
++	{ 0x0190, 0x87 }, { 0x0192, 0x48 }, { 0x05e4, 0x00 },
++	{ 0x05e5, 0x00 }, { 0x05e6, 0x0f }, { 0x05e7, 0x05 },
++	{ 0x05e8, 0x26 }, { 0x05e9, 0x00 }, { 0x05ea, 0x05 },
++	{ 0x05eb, 0x03 }, { 0x0024, 0x40 },
++};
++
++static const struct reg_sequence hm2056_656x496_regs[] = {
++	{ 0x0024, 0x00 }, { 0x0006, 0x00 }, { 0x000d, 0x11 },
++	{ 0x000e, 0x11 }, { 0x0012, 0x1c }, { 0x0013, 0x01 },
++	{ 0x002a, 0x2c }, { 0x0071, 0xff }, { 0x0074, 0x1b },
++	{ 0x0082, 0xa2 }, { 0x0131, 0xb8 }, { 0x0144, 0x00 },
++	{ 0x0190, 0x80 }, { 0x0192, 0x48 }, { 0x05e4, 0x4e },
++	{ 0x05e5, 0x00 }, { 0x05e6, 0xdd }, { 0x05e7, 0x02 },
++	{ 0x05e8, 0x40 }, { 0x05e9, 0x00 }, { 0x05ea, 0x2f },
++	{ 0x05eb, 0x02 }, { 0x0024, 0x40 },
++};
++
++static const struct reg_sequence hm2056_1620x1220_regs[] = {
++	{ 0x0024, 0x00 }, { 0x0006, 0x00 }, { 0x000d, 0x00 },
++	{ 0x000e, 0x00 }, { 0x0012, 0x04 }, { 0x0013, 0x00 },
++	{ 0x002a, 0x2f }, { 0x0071, 0xab }, { 0x0074, 0x13 },
++	{ 0x0082, 0xe2 }, { 0x0131, 0xb8 }, { 0x0144, 0x00 },
++	{ 0x0190, 0x87 }, { 0x0192, 0x48 }, { 0x05e6, 0x53 },
++	{ 0x05e7, 0x06 }, { 0x05ea, 0xc3 }, { 0x05eb, 0x04 },
++	{ 0x0024, 0x40 },
++};
++
++static const struct reg_sequence hm2056_1296x812_regs[] = {
++	{ 0x0024, 0x00 }, { 0x0006, 0x04 }, { 0x000d, 0x00 },
++	{ 0x000e, 0x00 }, { 0x0012, 0x08 }, { 0x0013, 0x00 },
++	{ 0x002a, 0x2f }, { 0x0071, 0x99 }, { 0x0074, 0x13 },
++	{ 0x0082, 0xe2 }, { 0x0131, 0xb8 }, { 0x0144, 0x00 },
++	{ 0x0190, 0x87 }, { 0x0192, 0x48 }, { 0x05e4, 0x00 },
++	{ 0x05e5, 0x00 }, { 0x05e6, 0x0f }, { 0x05e7, 0x05 },
++	{ 0x05e8, 0x00 }, { 0x05e9, 0x00 }, { 0x05ea, 0x2b },
++	{ 0x05eb, 0x03 }, { 0x0024, 0x40 },
++};
++
++static const struct reg_sequence hm2056_1296x732_regs[] = {
++	{ 0x0024, 0x00 }, { 0x0006, 0x08 }, { 0x000d, 0x00 },
++	{ 0x000e, 0x00 }, { 0x0012, 0x08 }, { 0x0013, 0x00 },
++	{ 0x002a, 0x2f }, { 0x0071, 0x99 }, { 0x0074, 0x13 },
++	{ 0x0082, 0xe2 }, { 0x0131, 0xb8 }, { 0x0144, 0x00 },
++	{ 0x0190, 0x87 }, { 0x0192, 0x50 }, { 0x05e6, 0x0f },
++	{ 0x05e7, 0x05 }, { 0x05ea, 0xdb }, { 0x05eb, 0x02 },
++	{ 0x0024, 0x40 },
++};
++
++static const struct reg_sequence hm2056_812x626_regs[] = {
++	{ 0x0024, 0x00 }, { 0x0006, 0x00 }, { 0x000d, 0x11 },
++	{ 0x000e, 0x11 }, { 0x0012, 0x1c }, { 0x0013, 0x01 },
++	{ 0x002a, 0x2c }, { 0x0071, 0xff }, { 0x0074, 0x1b },
++	{ 0x0082, 0xa2 }, { 0x0131, 0xb8 }, { 0x0144, 0x00 },
++	{ 0x0190, 0x80 }, { 0x0192, 0x48 }, { 0x05e6, 0x2b },
++	{ 0x05e7, 0x03 }, { 0x05ea, 0x71 }, { 0x05eb, 0x02 },
++	{ 0x0024, 0x40 },
++};
++
++#define HM2056_MODE(w, h, _rows, _hts, _vblank, _link_freq) {	\
++	.width = w,						\
++	.height = h,						\
++	.rows = _rows,						\
++	.hts = _hts,						\
++	.vblank = _vblank,					\
++	.link_freq = _link_freq,				\
++	.regs = hm2056_##w##x##h##_regs,			\
++	.num_regs = ARRAY_SIZE(hm2056_##w##x##h##_regs),	\
++}
++
++static const struct hm2056_mode hm2056_modes[] = {
++	HM2056_MODE(1620, 1220, 1220, 1919, 138, 0),
++	HM2056_MODE(1296, 812, 812, 1595, 141, 0),
++	HM2056_MODE(1296, 732, 732, 1595, 142, 0),
++	/* Standard sizes with a border of 16 pixels */
++	HM2056_MODE(1616, 1216, 1220, 1919, 138, 0),
++	HM2056_MODE(1296, 736, 812, 1595, 141, 0),
++	HM2056_MODE(656, 496, 626, 1223, 314, 1),
++	/* 2x2 binning */
++	HM2056_MODE(812, 626, 626, 1223, 314, 1),
++};
++
++static inline struct hm2056 *to_hm2056(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct hm2056, sd);
++}
++
++static int hm2056_update_exposure_range(struct hm2056 *sensor)
++{
++	int max = sensor->mode->rows + sensor->vblank->val -
++		  HM2056_EXPOSURE_MARGIN;
++
++	return __v4l2_ctrl_modify_range(sensor->exposure, 1, max, 1, 600);
++}
++
++static void hm2056_write16(struct hm2056 *sensor, u32 reg_high, u32 reg_low,
++			   u32 val, int *err)
++{
++	cci_write(sensor->regmap, reg_high, val >> 8, err);
++	cci_write(sensor->regmap, reg_low, val & 0xff, err);
++}
++
++static int hm2056_read16(struct hm2056 *sensor, u32 reg_high, u32 reg_low,
++			 u32 *val)
++{
++	u64 high, low;
++	int ret = 0;
++
++	cci_read(sensor->regmap, reg_high, &high, &ret);
++	cci_read(sensor->regmap, reg_low, &low, &ret);
++	if (!ret)
++		*val = high << 8 | low;
++
++	return ret;
++}
++
++static int hm2056_write_exposure(struct hm2056 *sensor)
++{
++	bool enable = sensor->exposure_auto->val == V4L2_EXPOSURE_AUTO;
++	int ret = 0;
++
++	cci_update_bits(sensor->regmap, HM2056_REG_AUTO_CTRL,
++			HM2056_AUTO_CTRL_EXPOSURE,
++			enable ? HM2056_AUTO_CTRL_EXPOSURE : 0, &ret);
++	if (enable)
++		return ret;
++
++	hm2056_write16(sensor, HM2056_REG_EXPOSURE_H, HM2056_REG_EXPOSURE_L,
++		       sensor->exposure->val, &ret);
++	cci_write(sensor->regmap, HM2056_REG_ANALOGUE_GAIN,
++		  sensor->analogue_gain->val, &ret);
++	cci_write(sensor->regmap, HM2056_REG_DIGITAL_GAIN,
++		  sensor->digital_gain->val, &ret);
++
++	return ret;
++}
++
++/*
++ * The automatic exposure works in steps of half a period of the mains frequency
++ * and extends the frame when the exposure does not fit. It prefers a long
++ * exposure over gain, so limit it to one frame to keep the frame rate. With
++ * exposure priority it may halve the frame rate.
++ */
++static int hm2056_write_exposure_limits(struct hm2056 *sensor)
++{
++	const struct hm2056_mode *mode = sensor->mode;
++	u32 rate = (u32)HM2056_PIXEL_RATE(mode->link_freq) / mode->hts;
++	bool is_60hz = sensor->power_line_freq->val ==
++		       V4L2_CID_POWER_LINE_FREQUENCY_60HZ;
++	u32 step = rate / (is_60hz ? 120 : 100);
++	u32 max = mode->rows + sensor->vblank->val;
++	int ret = 0;
++
++	if (sensor->exposure_priority->val)
++		max *= 2;
++	max = rounddown(max - HM2056_EXPOSURE_MARGIN, step);
++
++	hm2056_write16(sensor, HM2056_REG_EXPOSURE_STEP_H,
++		       HM2056_REG_EXPOSURE_STEP_L, step, &ret);
++	hm2056_write16(sensor, HM2056_REG_AUTO_EXPOSURE_MAX_H,
++		       HM2056_REG_AUTO_EXPOSURE_MAX_L, max, &ret);
++
++	return ret;
++}
++
++static int hm2056_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct hm2056 *sensor = container_of(ctrl->handler, struct hm2056,
++					     handler);
++	u64 val;
++	int ret;
++
++	/* The registers can only be read while the sensor is on. */
++	if (!pm_runtime_get_if_in_use(sensor->sd.dev))
++		return 0;
++
++	ret = 0;
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE_AUTO:
++		ret = hm2056_read16(sensor, HM2056_REG_EXPOSURE_H,
++				    HM2056_REG_EXPOSURE_L,
++				    &sensor->exposure->val);
++		if (!cci_read(sensor->regmap, HM2056_REG_ANALOGUE_GAIN, &val,
++			      &ret))
++			sensor->analogue_gain->val = val;
++		if (!cci_read(sensor->regmap, HM2056_REG_DIGITAL_GAIN, &val,
++			      &ret))
++			sensor->digital_gain->val = val;
++		break;
++	case V4L2_CID_AUTO_WHITE_BALANCE:
++		ret = hm2056_read16(sensor, HM2056_REG_AWB_RED_H,
++				    HM2056_REG_AWB_RED_L,
++				    &sensor->red_balance->val);
++		if (ret)
++			break;
++		ret = hm2056_read16(sensor, HM2056_REG_AWB_BLUE_H,
++				    HM2056_REG_AWB_BLUE_L,
++				    &sensor->blue_balance->val);
++		if (ret)
++			break;
++		sensor->red_balance->val *= HM2056_BALANCE_UNITY / 256;
++		sensor->blue_balance->val *= HM2056_BALANCE_UNITY / 256;
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put(sensor->sd.dev);
++
++	return ret;
++}
++
++static int hm2056_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct hm2056 *sensor = container_of(ctrl->handler, struct hm2056,
++					     handler);
++	int ret;
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		ret = hm2056_update_exposure_range(sensor);
++		if (ret)
++			return ret;
++	}
++
++	/* The controls are written when streaming starts. */
++	if (!pm_runtime_get_if_in_use(sensor->sd.dev))
++		return 0;
++
++	ret = 0;
++	switch (ctrl->id) {
++	case V4L2_CID_VBLANK:
++		hm2056_write16(sensor, HM2056_REG_VBLANK_H, HM2056_REG_VBLANK_L,
++			       ctrl->val, &ret);
++		if (!ret)
++			ret = hm2056_write_exposure_limits(sensor);
++		break;
++	case V4L2_CID_POWER_LINE_FREQUENCY:
++	case V4L2_CID_EXPOSURE_AUTO_PRIORITY:
++		ret = hm2056_write_exposure_limits(sensor);
++		break;
++	case V4L2_CID_EXPOSURE_AUTO:
++		ret = hm2056_write_exposure(sensor);
++		break;
++	case V4L2_CID_AUTO_WHITE_BALANCE:
++		cci_update_bits(sensor->regmap, HM2056_REG_AUTO_CTRL,
++				HM2056_AUTO_CTRL_WHITE_BALANCE,
++				ctrl->val ? HM2056_AUTO_CTRL_WHITE_BALANCE : 0,
++				&ret);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	cci_write(sensor->regmap, HM2056_REG_COMMAND_UPDATE, 1, &ret);
++	cci_write(sensor->regmap, HM2056_REG_AUTO_UPDATE, 1, &ret);
++
++	pm_runtime_put(sensor->sd.dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops hm2056_ctrl_ops = {
++	.g_volatile_ctrl = hm2056_g_volatile_ctrl,
++	.s_ctrl = hm2056_s_ctrl,
++};
++
++static void hm2056_fill_format(const struct hm2056_mode *mode,
++			       struct v4l2_mbus_framefmt *fmt)
++{
++	memset(fmt, 0, sizeof(*fmt));
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->code = MEDIA_BUS_FMT_SGRBG8_1X8;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++}
++
++static int hm2056_set_mode(struct hm2056 *sensor,
++			   const struct hm2056_mode *mode)
++{
++	int ret;
++
++	if (mode == sensor->mode)
++		return 0;
++
++	sensor->mode = mode;
++
++	ret = __v4l2_ctrl_s_ctrl(sensor->link_freq, mode->link_freq);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_s_ctrl_int64(sensor->pixel_rate,
++				       HM2056_PIXEL_RATE(mode->link_freq));
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(sensor->hblank, mode->hts - mode->width,
++				       mode->hts - mode->width, 1,
++				       mode->hts - mode->width);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(sensor->vblank, HM2056_VBLANK_MIN,
++				       HM2056_VBLANK_MAX, 1, mode->vblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_s_ctrl(sensor->vblank, mode->vblank);
++	if (ret)
++		return ret;
++
++	return hm2056_update_exposure_range(sensor);
++}
++
++static int hm2056_set_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *format)
++{
++	const struct hm2056_mode *mode;
++
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
++	    v4l2_subdev_is_streaming(sd))
++		return -EBUSY;
++
++	mode = v4l2_find_nearest_size(hm2056_modes, ARRAY_SIZE(hm2056_modes),
++				      width, height, format->format.width,
++				      format->format.height);
++
++	hm2056_fill_format(mode, &format->format);
++	*v4l2_subdev_state_get_format(state, 0) = format->format;
++
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE)
++		return hm2056_set_mode(to_hm2056(sd), mode);
++
++	return 0;
++}
++
++static int hm2056_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.top = 0;
++		sel->r.left = 0;
++		sel->r.width = HM2056_NATIVE_WIDTH;
++		sel->r.height = HM2056_NATIVE_HEIGHT;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int hm2056_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_SGRBG8_1X8;
++
++	return 0;
++}
++
++static int hm2056_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index >= ARRAY_SIZE(hm2056_modes))
++		return -EINVAL;
++
++	fse->min_width = hm2056_modes[fse->index].width;
++	fse->max_width = fse->min_width;
++	fse->min_height = hm2056_modes[fse->index].height;
++	fse->max_height = fse->min_height;
++
++	return 0;
++}
++
++static int hm2056_enum_frame_interval(struct v4l2_subdev *sd,
++				      struct v4l2_subdev_state *state,
++				      struct v4l2_subdev_frame_interval_enum *fie)
++{
++	unsigned int i;
++
++	if (fie->index)
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(hm2056_modes); i++) {
++		const struct hm2056_mode *mode = &hm2056_modes[i];
++
++		if (mode->width != fie->width || mode->height != fie->height)
++			continue;
++
++		fie->interval.numerator = mode->hts *
++					  (mode->rows + mode->vblank);
++		fie->interval.denominator = HM2056_PIXEL_RATE(mode->link_freq);
++
++		return 0;
++	}
++
++	return -EINVAL;
++}
++
++static int hm2056_get_frame_interval(struct v4l2_subdev *sd,
++				     struct v4l2_subdev_state *state,
++				     struct v4l2_subdev_frame_interval *fi)
++{
++	struct hm2056 *sensor = to_hm2056(sd);
++	const struct hm2056_mode *mode = sensor->mode;
++
++	fi->interval.numerator = mode->hts *
++				 (mode->rows + sensor->vblank->val);
++	fi->interval.denominator = HM2056_PIXEL_RATE(mode->link_freq);
++
++	return 0;
++}
++
++static int hm2056_power_off(struct device *dev)
++{
++	struct hm2056 *sensor = to_hm2056(dev_get_drvdata(dev));
++
++	gpiod_set_value_cansleep(sensor->reset, 1);
++	gpiod_set_value_cansleep(sensor->powerdown, 1);
++
++	return 0;
++}
++
++static int hm2056_power_on(struct device *dev)
++{
++	struct hm2056 *sensor = to_hm2056(dev_get_drvdata(dev));
++
++	/* ACPI has switched on the supplies and the clock. */
++	fsleep(5 * USEC_PER_MSEC);
++	gpiod_set_value_cansleep(sensor->powerdown, 0);
++	fsleep(5 * USEC_PER_MSEC);
++	gpiod_set_value_cansleep(sensor->reset, 0);
++	fsleep(20 * USEC_PER_MSEC);
++
++	return 0;
++}
++
++static int hm2056_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct hm2056 *sensor = to_hm2056(sd);
++	const struct hm2056_mode *mode = sensor->mode;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(sd->dev);
++	if (ret)
++		return ret;
++
++	ret = regmap_multi_reg_write(sensor->regmap, hm2056_init_regs,
++				     ARRAY_SIZE(hm2056_init_regs));
++	if (ret)
++		goto error_power;
++
++	ret = regmap_multi_reg_write(sensor->regmap, mode->regs,
++				     mode->num_regs);
++	if (ret)
++		goto error_power;
++
++	ret = __v4l2_ctrl_handler_setup(&sensor->handler);
++	if (ret)
++		goto error_power;
++
++	cci_write(sensor->regmap, CCI_REG8(0x0000), 1, &ret);
++	cci_write(sensor->regmap, HM2056_REG_COMMAND_UPDATE, 1, &ret);
++	cci_write(sensor->regmap, HM2056_REG_AUTO_UPDATE, 1, &ret);
++	cci_write(sensor->regmap, HM2056_REG_STREAM, 1, &ret);
++	if (ret)
++		goto error_power;
++
++	return 0;
++
++error_power:
++	pm_runtime_put(sd->dev);
++
++	return ret;
++}
++
++static int hm2056_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct hm2056 *sensor = to_hm2056(sd);
++	int ret;
++
++	ret = cci_write(sensor->regmap, HM2056_REG_STREAM, 0, NULL);
++
++	/* The sensor finishes the current frame before it stops. */
++	fsleep(100 * USEC_PER_MSEC);
++
++	pm_runtime_put(sd->dev);
++
++	return ret;
++}
++
++static const struct v4l2_subdev_video_ops hm2056_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops hm2056_pad_ops = {
++	.enum_mbus_code = hm2056_enum_mbus_code,
++	.enum_frame_size = hm2056_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = hm2056_set_fmt,
++	.get_selection = hm2056_get_selection,
++	.enum_frame_interval = hm2056_enum_frame_interval,
++	.get_frame_interval = hm2056_get_frame_interval,
++	.enable_streams = hm2056_enable_streams,
++	.disable_streams = hm2056_disable_streams,
++};
++
++static const struct v4l2_subdev_ops hm2056_ops = {
++	.video = &hm2056_video_ops,
++	.pad = &hm2056_pad_ops,
++};
++
++static int hm2056_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	hm2056_fill_format(&hm2056_modes[0],
++			   v4l2_subdev_state_get_format(state, 0));
++
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops hm2056_internal_ops = {
++	.init_state = hm2056_init_state,
++};
++
++static int hm2056_init_controls(struct hm2056 *sensor)
++{
++	const struct hm2056_mode *mode = sensor->mode;
++	struct v4l2_ctrl_handler *hdl = &sensor->handler;
++	const struct v4l2_ctrl_ops *ops = &hm2056_ctrl_ops;
++	int max = mode->rows + mode->vblank - HM2056_EXPOSURE_MARGIN;
++
++	v4l2_ctrl_handler_init(hdl, 13);
++
++	sensor->exposure_auto =
++		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_EXPOSURE_AUTO,
++				       V4L2_EXPOSURE_MANUAL, 0,
++				       V4L2_EXPOSURE_AUTO);
++	sensor->exposure = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_EXPOSURE, 1,
++					     max, 1, 600);
++	sensor->analogue_gain = v4l2_ctrl_new_std(hdl, ops,
++						  V4L2_CID_ANALOGUE_GAIN,
++						  0, 3, 1, 1);
++	sensor->digital_gain = v4l2_ctrl_new_std(hdl, ops,
++						 V4L2_CID_DIGITAL_GAIN,
++						 HM2056_DIGITAL_GAIN_UNITY,
++						 255, 1,
++						 HM2056_DIGITAL_GAIN_UNITY);
++
++	sensor->power_line_freq =
++		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_POWER_LINE_FREQUENCY,
++				       V4L2_CID_POWER_LINE_FREQUENCY_60HZ,
++				       BIT(V4L2_CID_POWER_LINE_FREQUENCY_DISABLED),
++				       V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
++	sensor->exposure_priority =
++		v4l2_ctrl_new_std(hdl, ops, V4L2_CID_EXPOSURE_AUTO_PRIORITY,
++				  0, 1, 1, 0);
++
++	sensor->white_balance_auto =
++		v4l2_ctrl_new_std(hdl, ops, V4L2_CID_AUTO_WHITE_BALANCE,
++				  0, 1, 1, 1);
++	/* The gains can be read but not set. */
++	sensor->red_balance = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_RED_BALANCE,
++						0, 4095, 1,
++						HM2056_BALANCE_UNITY);
++	sensor->blue_balance = v4l2_ctrl_new_std(hdl, ops,
++						 V4L2_CID_BLUE_BALANCE,
++						 0, 4095, 1,
++						 HM2056_BALANCE_UNITY);
++
++	sensor->vblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VBLANK,
++					   HM2056_VBLANK_MIN, HM2056_VBLANK_MAX,
++					   1, mode->vblank);
++	sensor->hblank = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_HBLANK,
++					   mode->hts - mode->width,
++					   mode->hts - mode->width, 1,
++					   mode->hts - mode->width);
++	sensor->link_freq = v4l2_ctrl_new_int_menu(hdl, NULL, V4L2_CID_LINK_FREQ,
++						   ARRAY_SIZE(hm2056_link_freqs) - 1,
++						   0, hm2056_link_freqs);
++	sensor->pixel_rate = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE,
++					       0, HM2056_PIXEL_RATE(0), 1,
++					       HM2056_PIXEL_RATE(0));
++	if (hdl->error)
++		return hdl->error;
++
++	v4l2_ctrl_auto_cluster(4, &sensor->exposure_auto, V4L2_EXPOSURE_MANUAL,
++			       true);
++	v4l2_ctrl_cluster(3, &sensor->white_balance_auto);
++	sensor->red_balance->flags |= V4L2_CTRL_FLAG_READ_ONLY |
++				      V4L2_CTRL_FLAG_VOLATILE;
++	sensor->blue_balance->flags |= V4L2_CTRL_FLAG_READ_ONLY |
++				       V4L2_CTRL_FLAG_VOLATILE;
++
++	sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	sensor->sd.ctrl_handler = hdl;
++
++	return 0;
++}
++
++static int hm2056_check_hwcfg(struct device *dev)
++{
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct fwnode_handle *ep;
++	unsigned long bitmap;
++	u32 mclk;
++	int ret;
++
++	/* On ACPI systems the bridge code adds the endpoint later. */
++	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), 0, 0, 0);
++	if (!ep)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "waiting for fwnode graph endpoint\n");
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return dev_err_probe(dev, ret, "parsing endpoint failed\n");
++
++	ret = fwnode_property_read_u32(dev_fwnode(dev), "clock-frequency",
++				       &mclk);
++	if (ret) {
++		dev_err_probe(dev, ret, "reading clock-frequency failed\n");
++		goto out_free;
++	}
++
++	if (mclk != HM2056_MCLK_FREQ) {
++		ret = dev_err_probe(dev, -EINVAL,
++				    "external clock %u is not supported\n",
++				    mclk);
++		goto out_free;
++	}
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != 1) {
++		ret = dev_err_probe(dev, -EINVAL,
++				    "%u data lanes are not supported\n",
++				    bus_cfg.bus.mipi_csi2.num_data_lanes);
++		goto out_free;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       hm2056_link_freqs,
++				       ARRAY_SIZE(hm2056_link_freqs), &bitmap);
++
++out_free:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int hm2056_detect(struct hm2056 *sensor)
++{
++	struct device *dev = sensor->sd.dev;
++	u64 high, low;
++	unsigned int id;
++	int ret = 0;
++
++	cci_read(sensor->regmap, HM2056_REG_CHIP_ID_H, &high, &ret);
++	cci_read(sensor->regmap, HM2056_REG_CHIP_ID_L, &low, &ret);
++	if (ret)
++		return dev_err_probe(dev, ret, "reading the chip ID failed\n");
++
++	id = high << 8 | low;
++	if (id != HM2056_CHIP_ID)
++		return dev_err_probe(dev, -ENODEV, "unexpected chip ID 0x%x\n",
++				     id);
++
++	return 0;
++}
++
++static int hm2056_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct hm2056 *sensor;
++	int ret;
++
++	ret = hm2056_check_hwcfg(dev);
++	if (ret)
++		return ret;
++
++	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++
++	sensor->mode = &hm2056_modes[0];
++
++	sensor->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset))
++		return dev_err_probe(dev, PTR_ERR(sensor->reset),
++				     "getting the reset GPIO failed\n");
++
++	sensor->powerdown = devm_gpiod_get_optional(dev, "powerdown",
++						    GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->powerdown))
++		return dev_err_probe(dev, PTR_ERR(sensor->powerdown),
++				     "getting the powerdown GPIO failed\n");
++
++	sensor->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(sensor->regmap))
++		return PTR_ERR(sensor->regmap);
++
++	v4l2_i2c_subdev_init(&sensor->sd, client, &hm2056_ops);
++	sensor->sd.internal_ops = &hm2056_internal_ops;
++	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	hm2056_power_on(dev);
++
++	ret = hm2056_detect(sensor);
++	if (ret)
++		goto error_power;
++
++	ret = hm2056_init_controls(sensor);
++	if (ret)
++		goto error_handler;
++
++	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
++	if (ret)
++		goto error_handler;
++
++	sensor->sd.state_lock = sensor->handler.lock;
++	ret = v4l2_subdev_init_finalize(&sensor->sd);
++	if (ret)
++		goto error_entity;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
++	if (ret)
++		goto error_pm;
++
++	pm_runtime_idle(dev);
++
++	return 0;
++
++error_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++	v4l2_subdev_cleanup(&sensor->sd);
++error_entity:
++	media_entity_cleanup(&sensor->sd.entity);
++error_handler:
++	v4l2_ctrl_handler_free(&sensor->handler);
++error_power:
++	hm2056_power_off(dev);
++
++	return ret;
++}
++
++static void hm2056_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct hm2056 *sensor = to_hm2056(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&sensor->handler);
++
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev)) {
++		hm2056_power_off(&client->dev);
++		pm_runtime_set_suspended(&client->dev);
++	}
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(hm2056_pm_ops, hm2056_power_off,
++				 hm2056_power_on, NULL);
++
++static const struct acpi_device_id hm2056_acpi_match[] = {
++	{ "HIMX2056" },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, hm2056_acpi_match);
++
++static struct i2c_driver hm2056_driver = {
++	.driver = {
++		.name = "hm2056",
++		.pm = pm_sleep_ptr(&hm2056_pm_ops),
++		.acpi_match_table = hm2056_acpi_match,
++	},
++	.probe = hm2056_probe,
++	.remove = hm2056_remove,
++};
++module_i2c_driver(hm2056_driver);
++
++MODULE_DESCRIPTION("Himax HM2056 camera sensor driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/ov5648.c b/drivers/media/i2c/ov5648.c
+index 006aeb9..0d2d3c2 100644
+--- a/drivers/media/i2c/ov5648.c
++++ b/drivers/media/i2c/ov5648.c
+@@ -4,6 +4,7 @@
+  * Author: Paul Kocialkowski <paul.kocialkowski@bootlin.com>
+  */
+ 
++#include <linux/acpi.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+@@ -13,6 +14,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/videodev2.h>
++#include <linux/workqueue.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+@@ -21,7 +23,6 @@
+ 
+ /* Clock rate */
+ 
+-#define OV5648_XVCLK_RATE			24000000
+ 
+ /* Register definitions */
+ 
+@@ -488,6 +489,9 @@
+ #define OV5648_GAIN_GREEN_LIMIT_REG		0x518d
+ #define OV5648_GAIN_BLUE_LIMIT_REG		0x518e
+ #define OV5648_AWB_FRAME_COUNT_REG		0x518f
++#define OV5648_AWB_AVG_RED_REG			0x5196
++#define OV5648_AWB_AVG_GREEN_REG		0x5197
++#define OV5648_AWB_AVG_BLUE_REG			0x5198
+ #define OV5648_AWB_BASE_MAN_REG			0x51df
+ 
+ /* Macros */
+@@ -585,6 +589,14 @@ struct ov5648_pll2_config {
+  * - crop_end_y = crop_start_y + offset_y + output_size_y - 1
+  */
+ 
++struct ov5648_clock_config {
++	unsigned long xvclk_rate;
++
++	/* 8-bit config followed by 10-bit config. */
++	const struct ov5648_pll1_config *pll1_config[2];
++	const struct ov5648_pll2_config *pll2_config;
++};
++
+ struct ov5648_mode {
+ 	unsigned int crop_start_x;
+ 	unsigned int offset_x;
+@@ -609,10 +621,6 @@ struct ov5648_mode {
+ 	/* 8-bit frame interval followed by 10-bit frame interval. */
+ 	struct v4l2_fract frame_interval[2];
+ 
+-	/* 8-bit config followed by 10-bit config. */
+-	const struct ov5648_pll1_config *pll1_config[2];
+-	const struct ov5648_pll2_config *pll2_config;
+-
+ 	const struct ov5648_register_value *register_values;
+ 	unsigned int register_values_count;
+ };
+@@ -650,6 +658,7 @@ struct ov5648_sensor {
+ 	struct regulator *dvdd;
+ 	struct regulator *dovdd;
+ 	struct clk *xvclk;
++	const struct ov5648_clock_config *clock_config;
+ 
+ 	struct v4l2_fwnode_endpoint endpoint;
+ 	struct v4l2_subdev subdev;
+@@ -659,6 +668,13 @@ struct ov5648_sensor {
+ 
+ 	struct ov5648_state state;
+ 	struct ov5648_ctrls ctrls;
++
++	/* White balance limited to known light sources, protected by mutex. */
++	struct delayed_work awb_work;
++	bool awb_limited;
++	bool awb_settled;
++	u32 awb_red;
++	u32 awb_blue;
+ };
+ 
+ /* Static definitions */
+@@ -703,21 +719,84 @@ static const struct ov5648_pll2_config ov5648_pll2_config_native = {
+ 	.sel_div	= 1,
+ };
+ 
++/*
++ * XVCLK = 19.2 MHz
++ * SCLK  = 84 MHz
++ * PCLK  = 84 MHz
++ */
++static const struct ov5648_pll1_config ov5648_pll1_config_19_2_8_bits = {
++	.pll_pre_div	= 2,
++	.pll_mul	= 70,
++	.sys_div	= 2,
++	.root_div	= 1,
++	.sclk_div	= 1,
++	.mipi_div	= 1,
++};
++
++/*
++ * XVCLK = 19.2 MHz
++ * SCLK  = 84.48 MHz
++ * PCLK  = 84.48 MHz
++ */
++static const struct ov5648_pll1_config ov5648_pll1_config_19_2_10_bits = {
++	.pll_pre_div	= 2,
++	.pll_mul	= 88,
++	.sys_div	= 2,
++	.root_div	= 1,
++	.sclk_div	= 1,
++	.mipi_div	= 1,
++};
++
++/*
++ * XVCLK = 19.2 MHz
++ * ADCLK = 211.2 MHz
++ */
++static const struct ov5648_pll2_config ov5648_pll2_config_19_2 = {
++	.plls_pre_div	= 2,
++	.plls_div_r	= 1,
++	.plls_mul	= 22,
++	.sys_div	= 1,
++	.sel_div	= 1,
++};
++
++static const struct ov5648_clock_config ov5648_clock_configs[] = {
++	{
++		.xvclk_rate	= 24000000,
++		.pll1_config	= {
++			&ov5648_pll1_config_native_8_bits,
++			&ov5648_pll1_config_native_10_bits,
++		},
++		.pll2_config	= &ov5648_pll2_config_native,
++	},
++	{
++		.xvclk_rate	= 19200000,
++		.pll1_config	= {
++			&ov5648_pll1_config_19_2_8_bits,
++			&ov5648_pll1_config_19_2_10_bits,
++		},
++		.pll2_config	= &ov5648_pll2_config_19_2,
++	},
++};
++
++/*
++ * The sensor sends no picture lines when the output is as wide as the crop
++ * window, keep a margin on all sides.
++ */
+ static const struct ov5648_mode ov5648_modes[] = {
+ 	/* 2592x1944 */
+ 	{
+ 		/* Horizontal */
+-		.crop_start_x	= 16,
+-		.offset_x	= 0,
++		.crop_start_x	= 0,
++		.offset_x	= 16,
+ 		.output_size_x	= 2592,
+-		.crop_end_x	= 2607,
++		.crop_end_x	= 2623,
+ 		.hts		= 2816,
+ 
+ 		/* Vertical */
+-		.crop_start_y	= 6,
+-		.offset_y	= 0,
++		.crop_start_y	= 0,
++		.offset_y	= 6,
+ 		.output_size_y	= 1944,
+-		.crop_end_y	= 1949,
++		.crop_end_y	= 1955,
+ 		.vts		= 1984,
+ 
+ 		/* Subsample increase */
+@@ -731,28 +810,21 @@ static const struct ov5648_mode ov5648_modes[] = {
+ 			{ 1,	15 },
+ 			{ 1,	15 },
+ 		},
+-
+-		/* PLL */
+-		.pll1_config	= {
+-			&ov5648_pll1_config_native_8_bits,
+-			&ov5648_pll1_config_native_10_bits,
+-		},
+-		.pll2_config	= &ov5648_pll2_config_native,
+ 	},
+ 	/* 1600x1200 (UXGA) */
+ 	{
+ 		/* Horizontal */
+-		.crop_start_x	= 512,
+-		.offset_x	= 0,
++		.crop_start_x	= 496,
++		.offset_x	= 16,
+ 		.output_size_x	= 1600,
+-		.crop_end_x	= 2111,
++		.crop_end_x	= 2127,
+ 		.hts		= 2816,
+ 
+ 		/* Vertical */
+-		.crop_start_y	= 378,
+-		.offset_y	= 0,
++		.crop_start_y	= 372,
++		.offset_y	= 6,
+ 		.output_size_y	= 1200,
+-		.crop_end_y	= 1577,
++		.crop_end_y	= 1583,
+ 		.vts		= 1984,
+ 
+ 		/* Subsample increase */
+@@ -766,28 +838,21 @@ static const struct ov5648_mode ov5648_modes[] = {
+ 			{ 1,	15 },
+ 			{ 1,	15 },
+ 		},
+-
+-		/* PLL */
+-		.pll1_config	= {
+-			&ov5648_pll1_config_native_8_bits,
+-			&ov5648_pll1_config_native_10_bits,
+-		},
+-		.pll2_config	= &ov5648_pll2_config_native,
+ 	},
+ 	/* 1920x1080 (Full HD) */
+ 	{
+ 		/* Horizontal */
+-		.crop_start_x	= 352,
+-		.offset_x	= 0,
++		.crop_start_x	= 336,
++		.offset_x	= 16,
+ 		.output_size_x	= 1920,
+-		.crop_end_x	= 2271,
++		.crop_end_x	= 2287,
+ 		.hts		= 2816,
+ 
+ 		/* Vertical */
+-		.crop_start_y	= 438,
+-		.offset_y	= 0,
++		.crop_start_y	= 432,
++		.offset_y	= 6,
+ 		.output_size_y	= 1080,
+-		.crop_end_y	= 1517,
++		.crop_end_y	= 1523,
+ 		.vts		= 1984,
+ 
+ 		/* Subsample increase */
+@@ -801,13 +866,6 @@ static const struct ov5648_mode ov5648_modes[] = {
+ 			{ 1,	15 },
+ 			{ 1,	15 },
+ 		},
+-
+-		/* PLL */
+-		.pll1_config	= {
+-			&ov5648_pll1_config_native_8_bits,
+-			&ov5648_pll1_config_native_10_bits,
+-		},
+-		.pll2_config	= &ov5648_pll2_config_native,
+ 	},
+ 	/* 1280x960 */
+ 	{
+@@ -839,13 +897,6 @@ static const struct ov5648_mode ov5648_modes[] = {
+ 			{ 1,	30 },
+ 			{ 1,	30 },
+ 		},
+-
+-		/* PLL */
+-		.pll1_config	= {
+-			&ov5648_pll1_config_native_8_bits,
+-			&ov5648_pll1_config_native_10_bits,
+-		},
+-		.pll2_config	= &ov5648_pll2_config_native,
+ 	},
+ 	/* 1280x720 (HD) */
+ 	{
+@@ -877,13 +928,6 @@ static const struct ov5648_mode ov5648_modes[] = {
+ 			{ 1,	30 },
+ 			{ 1,	30 },
+ 		},
+-
+-		/* PLL */
+-		.pll1_config	= {
+-			&ov5648_pll1_config_native_8_bits,
+-			&ov5648_pll1_config_native_10_bits,
+-		},
+-		.pll2_config	= &ov5648_pll2_config_native,
+ 	},
+ 	/* 640x480 (VGA) */
+ 	{
+@@ -915,13 +959,124 @@ static const struct ov5648_mode ov5648_modes[] = {
+ 			{ 1,	30 },
+ 			{ 1,	30 },
+ 		},
++	},
++	/* 1936x1096 (Full HD with border) */
++	{
++		/* Horizontal */
++		.crop_start_x	= 328,
++		.offset_x	= 16,
++		.output_size_x	= 1936,
++		.crop_end_x	= 2295,
++		.hts		= 2816,
+ 
+-		/* PLL */
+-		.pll1_config	= {
+-			&ov5648_pll1_config_native_8_bits,
+-			&ov5648_pll1_config_native_10_bits,
++		/* Vertical */
++		.crop_start_y	= 424,
++		.offset_y	= 6,
++		.output_size_y	= 1096,
++		.crop_end_y	= 1531,
++		.vts		= 1984,
++
++		/* Subsample increase */
++		.inc_x_odd	= 1,
++		.inc_x_even	= 1,
++		.inc_y_odd	= 1,
++		.inc_y_even	= 1,
++
++		/* Frame Interval */
++		.frame_interval	= {
++			{ 1,	15 },
++			{ 1,	15 },
++		},
++	},
++	/* 1616x1216 (UXGA with border) */
++	{
++		/* Horizontal */
++		.crop_start_x	= 488,
++		.offset_x	= 16,
++		.output_size_x	= 1616,
++		.crop_end_x	= 2135,
++		.hts		= 2816,
++
++		/* Vertical */
++		.crop_start_y	= 364,
++		.offset_y	= 6,
++		.output_size_y	= 1216,
++		.crop_end_y	= 1591,
++		.vts		= 1984,
++
++		/* Subsample increase */
++		.inc_x_odd	= 1,
++		.inc_x_even	= 1,
++		.inc_y_odd	= 1,
++		.inc_y_even	= 1,
++
++		/* Frame Interval */
++		.frame_interval	= {
++			{ 1,	15 },
++			{ 1,	15 },
++		},
++	},
++	/* 1296x736 (HD with border) */
++	{
++		/* Horizontal */
++		.crop_start_x	= 0,
++		.offset_x	= 8,
++		.output_size_x	= 1296,
++		.crop_end_x	= 2623,
++		.hts		= 1912,
++
++		/* Vertical */
++		.crop_start_y	= 238,
++		.offset_y	= 2,
++		.output_size_y	= 736,
++		.crop_end_y	= 1717,
++		.vts		= 1496,
++
++		/* Binning */
++		.binning_x	= true,
++
++		/* Subsample increase */
++		.inc_x_odd	= 3,
++		.inc_x_even	= 1,
++		.inc_y_odd	= 3,
++		.inc_y_even	= 1,
++
++		/* Frame Interval */
++		.frame_interval	= {
++			{ 1,	30 },
++			{ 1,	30 },
++		},
++	},
++	/* 656x496 (VGA with border) */
++	{
++		/* Horizontal */
++		.crop_start_x	= 648,
++		.offset_x	= 4,
++		.output_size_x	= 656,
++		.crop_end_x	= 1975,
++		.hts		= 1912,
++
++		/* Vertical */
++		.crop_start_y	= 478,
++		.offset_y	= 2,
++		.output_size_y	= 496,
++		.crop_end_y	= 1477,
++		.vts		= 1496,
++
++		/* Binning */
++		.binning_x	= true,
++
++		/* Subsample increase */
++		.inc_x_odd	= 3,
++		.inc_x_even	= 1,
++		.inc_y_odd	= 3,
++		.inc_y_even	= 1,
++
++		/* Frame Interval */
++		.frame_interval	= {
++			{ 1,	30 },
++			{ 1,	30 },
+ 		},
+-		.pll2_config	= &ov5648_pll2_config_native,
+ 	},
+ };
+ 
+@@ -934,11 +1089,47 @@ static const struct ov5648_register_value ov5648_init_sequence[] = {
+ 	/* PSRAM */
+ 	{ OV5648_PSRAM_CTRL1_REG, 0x0d },
+ 	{ OV5648_PSRAM_CTRLF_REG, 0xf5 },
++
++	/*
++	 * Analog readout. With the reset values, binning mixes pixels of
++	 * different colors and the picture is nearly gray.
++	 */
++	{ 0x3601, 0x33 },
++	{ 0x3602, 0x00 },
++	{ 0x3611, 0x0e },
++	{ 0x3612, 0x2b },
++	{ 0x3614, 0x50 },
++	{ 0x3620, 0x33 },
++	{ 0x3622, 0x00 },
++	{ 0x3630, 0xad },
++	{ 0x3631, 0x00 },
++	{ 0x3632, 0x94 },
++	{ 0x3633, 0x17 },
++	{ 0x3634, 0x14 },
++	{ 0x3704, 0xc0 },
++	{ 0x3705, 0x2a },
++	{ 0x3708, 0x63 },
++	{ 0x3709, 0x12 },
++	{ 0x370b, 0x23 },
++	{ 0x370d, 0x00 },
++	{ 0x370e, 0x00 },
++	{ 0x371c, 0x07 },
++	{ 0x3739, 0xd2 },
++	{ 0x373c, 0x00 },
++
++	/* Exposure target, keeps highlights below saturation. */
++	{ OV5648_WPT_REG, 0x58 },
++	{ OV5648_BPT_REG, 0x50 },
++	{ OV5648_WPT2_REG, 0x58 },
++	{ OV5648_BPT2_REG, 0x50 },
++	{ OV5648_VPT_HIGH_REG, 0x60 },
++	{ OV5648_VPT_LOW_REG, 0x28 },
+ };
+ 
+ static const s64 ov5648_link_freq_menu[] = {
+ 	210000000,
+ 	168000000,
++	211200000,
+ };
+ 
+ static const char *const ov5648_test_pattern_menu[] = {
+@@ -1255,11 +1446,11 @@ static int ov5648_mode_pll1_configure(struct ov5648_sensor *sensor,
+ 
+ 	switch (mbus_code) {
+ 	case MEDIA_BUS_FMT_SBGGR8_1X8:
+-		config = mode->pll1_config[0];
++		config = sensor->clock_config->pll1_config[0];
+ 		value |= OV5648_PLL_CTRL0_BITS(8);
+ 		break;
+ 	case MEDIA_BUS_FMT_SBGGR10_1X10:
+-		config = mode->pll1_config[1];
++		config = sensor->clock_config->pll1_config[1];
+ 		value |= OV5648_PLL_CTRL0_BITS(10);
+ 		break;
+ 	default:
+@@ -1295,7 +1486,7 @@ static int ov5648_mode_pll1_configure(struct ov5648_sensor *sensor,
+ static int ov5648_mode_pll2_configure(struct ov5648_sensor *sensor,
+ 				      const struct ov5648_mode *mode)
+ {
+-	const struct ov5648_pll2_config *config = mode->pll2_config;
++	const struct ov5648_pll2_config *config = sensor->clock_config->pll2_config;
+ 	int ret;
+ 
+ 	ret = ov5648_write(sensor, OV5648_PLLS_DIV_REG,
+@@ -1469,6 +1660,13 @@ static int ov5648_mode_configure(struct ov5648_sensor *sensor,
+ 	if (ret)
+ 		return ret;
+ 
++	/* Analog readout of binned and unbinned columns */
++
++	ret = ov5648_write(sensor, OV5648_ANALOG_CTRL1_REG_BASE + 0x0c,
++			   mode->binning_x ? 0xcf : 0xcc);
++	if (ret)
++		return ret;
++
+ 	/* PLLs */
+ 
+ 	ret = ov5648_mode_pll1_configure(sensor, mode, mbus_code);
+@@ -1500,10 +1698,10 @@ static unsigned long ov5648_mode_mipi_clk_rate(struct ov5648_sensor *sensor,
+ 
+ 	switch (mbus_code) {
+ 	case MEDIA_BUS_FMT_SBGGR8_1X8:
+-		config = mode->pll1_config[0];
++		config = sensor->clock_config->pll1_config[0];
+ 		break;
+ 	case MEDIA_BUS_FMT_SBGGR10_1X10:
+-		config = mode->pll1_config[1];
++		config = sensor->clock_config->pll1_config[1];
+ 		break;
+ 	default:
+ 		return 0;
+@@ -1618,39 +1816,171 @@ static int ov5648_gain_value(struct ov5648_sensor *sensor, u32 *gain)
+ 
+ /* White Balance */
+ 
+-static int ov5648_white_balance_auto_configure(struct ov5648_sensor *sensor,
+-					       bool enable)
+-{
+-	return ov5648_write(sensor, OV5648_AWB_CTRL_REG,
+-			    enable ? 0 : OV5648_AWB_CTRL_GAIN_MANUAL_EN);
+-}
++struct ov5648_awb_point {
++	u16 red;
++	u16 blue;
++};
+ 
+-static int ov5648_white_balance_configure(struct ov5648_sensor *sensor,
+-					  u32 red_balance, u32 blue_balance)
++/*
++ * Gains (1024 = 1.0) that make white neutral, from daylight at 8000 K to
++ * incandescent light at 2450 K.
++ */
++static const struct ov5648_awb_point ov5648_awb_points[] = {
++	{ 1808, 1028 },
++	{ 1719, 1113 },
++	{ 1594, 1250 },
++	{ 1520, 1339 },
++	{ 1334, 1598 },
++	{ 1137, 1931 },
++	{ 1030, 2140 },
++	{ 877, 2479 },
++};
++
++#define OV5648_AWB_STEPS	16
++#define OV5648_AWB_PERIOD_MS	150
++/* The black level of 16 (10 bit) is included in the 8-bit averages. */
++#define OV5648_AWB_AVG_BLACK	4
++#define OV5648_AWB_AVG_MIN	6
++
++static int ov5648_white_balance_gains_write(struct ov5648_sensor *sensor,
++					    u32 red, u32 blue)
+ {
+-	struct ov5648_ctrls *ctrls = &sensor->ctrls;
+ 	int ret;
+ 
+-	if (ctrls->white_balance_auto->val)
+-		return -EINVAL;
+-
+ 	ret = ov5648_write(sensor, OV5648_GAIN_RED_MAN_H_REG,
+-			   OV5648_GAIN_RED_MAN_H(red_balance));
++			   OV5648_GAIN_RED_MAN_H(red));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = ov5648_write(sensor, OV5648_GAIN_RED_MAN_L_REG,
+-			   OV5648_GAIN_RED_MAN_L(red_balance));
++			   OV5648_GAIN_RED_MAN_L(red));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = ov5648_write(sensor, OV5648_GAIN_BLUE_MAN_H_REG,
+-			   OV5648_GAIN_BLUE_MAN_H(blue_balance));
++			   OV5648_GAIN_BLUE_MAN_H(blue));
+ 	if (ret)
+ 		return ret;
+ 
+ 	return ov5648_write(sensor, OV5648_GAIN_BLUE_MAN_L_REG,
+-			    OV5648_GAIN_BLUE_MAN_L(blue_balance));
++			    OV5648_GAIN_BLUE_MAN_L(blue));
++}
++
++/* Find the light source whose gains bring the average color closest to gray. */
++static void ov5648_awb_find(int red, int green, int blue, u32 *red_gain,
++			    u32 *blue_gain)
++{
++	const struct ov5648_awb_point *p = ov5648_awb_points;
++	u32 best = U32_MAX;
++	unsigned int i;
++
++	for (i = 0; i <= (ARRAY_SIZE(ov5648_awb_points) - 1) * OV5648_AWB_STEPS; i++) {
++		unsigned int n = min(i / OV5648_AWB_STEPS,
++				     ARRAY_SIZE(ov5648_awb_points) - 2);
++		int f = i - n * OV5648_AWB_STEPS;
++		int r = p[n].red + (p[n + 1].red - p[n].red) * f / OV5648_AWB_STEPS;
++		int b = p[n].blue + (p[n + 1].blue - p[n].blue) * f / OV5648_AWB_STEPS;
++		int dr = clamp(red * r / green - 1024, -4096, 4096);
++		int db = clamp(blue * b / green - 1024, -4096, 4096);
++		u32 distance = dr * dr + db * db;
++
++		if (distance < best) {
++			best = distance;
++			*red_gain = r;
++			*blue_gain = b;
++		}
++	}
++}
++
++static int ov5648_awb_update(struct ov5648_sensor *sensor)
++{
++	u8 avg_red, avg_green, avg_blue;
++	u32 red, blue;
++	int ret;
++
++	ret = ov5648_read(sensor, OV5648_AWB_AVG_RED_REG, &avg_red);
++	if (ret)
++		return ret;
++
++	ret = ov5648_read(sensor, OV5648_AWB_AVG_GREEN_REG, &avg_green);
++	if (ret)
++		return ret;
++
++	ret = ov5648_read(sensor, OV5648_AWB_AVG_BLUE_REG, &avg_blue);
++	if (ret)
++		return ret;
++
++	/* Too dark to tell the light source. */
++	if (avg_green < OV5648_AWB_AVG_BLACK + OV5648_AWB_AVG_MIN)
++		return 0;
++
++	ov5648_awb_find(max(avg_red - OV5648_AWB_AVG_BLACK, 0),
++			avg_green - OV5648_AWB_AVG_BLACK,
++			max(avg_blue - OV5648_AWB_AVG_BLACK, 0), &red, &blue);
++
++	/* Move gradually, except for the first measurement of a stream. */
++	if (sensor->awb_settled) {
++		red = (3 * sensor->awb_red + red + 2) / 4;
++		blue = (3 * sensor->awb_blue + blue + 2) / 4;
++	}
++
++	sensor->awb_settled = true;
++	if (red == sensor->awb_red && blue == sensor->awb_blue)
++		return 0;
++
++	sensor->awb_red = red;
++	sensor->awb_blue = blue;
++
++	return ov5648_white_balance_gains_write(sensor, red, blue);
++}
++
++static void ov5648_awb_work(struct work_struct *work)
++{
++	struct ov5648_sensor *sensor = container_of(to_delayed_work(work),
++						    struct ov5648_sensor,
++						    awb_work);
++
++	mutex_lock(&sensor->mutex);
++
++	if (sensor->state.streaming) {
++		if (sensor->ctrls.white_balance_auto->cur.val &&
++		    ov5648_awb_update(sensor))
++			dev_warn_ratelimited(sensor->dev,
++					     "failed to update white balance\n");
++
++		queue_delayed_work(system_freezable_wq, &sensor->awb_work,
++				   msecs_to_jiffies(OV5648_AWB_PERIOD_MS));
++	}
++
++	mutex_unlock(&sensor->mutex);
++}
++
++static int ov5648_white_balance_auto_configure(struct ov5648_sensor *sensor,
++					       bool enable)
++{
++	int ret;
++
++	if (enable && sensor->awb_limited) {
++		ret = ov5648_white_balance_gains_write(sensor, sensor->awb_red,
++						       sensor->awb_blue);
++		if (ret)
++			return ret;
++
++		enable = false;
++	}
++
++	return ov5648_write(sensor, OV5648_AWB_CTRL_REG,
++			    enable ? 0 : OV5648_AWB_CTRL_GAIN_MANUAL_EN);
++}
++
++static int ov5648_white_balance_configure(struct ov5648_sensor *sensor,
++					  u32 red_balance, u32 blue_balance)
++{
++	if (sensor->ctrls.white_balance_auto->val)
++		return -EINVAL;
++
++	return ov5648_white_balance_gains_write(sensor, red_balance,
++						blue_balance);
+ }
+ 
+ /* Flip */
+@@ -1758,10 +2088,10 @@ static int ov5648_state_configure(struct ov5648_sensor *sensor,
+ 	if (sensor->state.streaming)
+ 		return -EBUSY;
+ 
+-	/* State will be configured at first power on otherwise. */
+-	if (pm_runtime_enabled(sensor->dev) &&
+-	    !pm_runtime_suspended(sensor->dev)) {
++	/* State will be configured at next power on otherwise. */
++	if (pm_runtime_get_if_active(sensor->dev) > 0) {
+ 		ret = ov5648_mode_configure(sensor, mode, mbus_code);
++		pm_runtime_put(sensor->dev);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1850,10 +2180,10 @@ static int ov5648_sensor_init(struct ov5648_sensor *sensor)
+ 	}
+ 
+ 	/* Configure current mode. */
+-	ret = ov5648_state_configure(sensor, sensor->state.mode,
+-				     sensor->state.mbus_code);
++	ret = ov5648_mode_configure(sensor, sensor->state.mode,
++				    sensor->state.mbus_code);
+ 	if (ret) {
+-		dev_err(sensor->dev, "failed to configure state\n");
++		dev_err(sensor->dev, "failed to configure mode\n");
+ 		return ret;
+ 	}
+ 
+@@ -1941,6 +2271,16 @@ static int ov5648_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+ 	struct ov5648_ctrls *ctrls = &sensor->ctrls;
+ 	int ret;
+ 
++	if (ctrl->id == V4L2_CID_AUTO_WHITE_BALANCE) {
++		ctrls->red_balance->val = sensor->awb_red;
++		ctrls->blue_balance->val = sensor->awb_blue;
++		return 0;
++	}
++
++	/* The registers can only be read while the sensor is on. */
++	if (pm_runtime_suspended(sensor->dev))
++		return 0;
++
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_EXPOSURE_AUTO:
+ 		ret = ov5648_exposure_value(sensor, &ctrls->exposure->val);
+@@ -2084,11 +2424,14 @@ static int ov5648_ctrls_init(struct ov5648_sensor *sensor)
+ 						V4L2_CID_BLUE_BALANCE, 0, 4095,
+ 						1, 1024);
+ 
+-	v4l2_ctrl_auto_cluster(3, &ctrls->white_balance_auto, 0, false);
++	v4l2_ctrl_auto_cluster(3, &ctrls->white_balance_auto, 0,
++			       sensor->awb_limited);
+ 
+ 	/* Flip */
+ 
+-	v4l2_ctrl_new_std(handler, ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
++	/* The sensor reads out mirrored, ACPI devices expect an upright image. */
++	v4l2_ctrl_new_std(handler, ops, V4L2_CID_HFLIP, 0, 1, 1,
++			  has_acpi_companion(sensor->dev) ? 1 : 0);
+ 	v4l2_ctrl_new_std(handler, ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
+ 
+ 	/* Test Pattern */
+@@ -2115,6 +2458,10 @@ static int ov5648_ctrls_init(struct ov5648_sensor *sensor)
+ 
+ 	ctrls->exposure->flags |= V4L2_CTRL_FLAG_VOLATILE;
+ 	ctrls->gain->flags |= V4L2_CTRL_FLAG_VOLATILE;
++	if (sensor->awb_limited) {
++		ctrls->red_balance->flags |= V4L2_CTRL_FLAG_VOLATILE;
++		ctrls->blue_balance->flags |= V4L2_CTRL_FLAG_VOLATILE;
++	}
+ 
+ 	ctrls->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 	ctrls->pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+@@ -2147,8 +2494,16 @@ static int ov5648_s_stream(struct v4l2_subdev *subdev, int enable)
+ 	ret = ov5648_sw_standby(sensor, !enable);
+ 	if (!ret)
+ 		state->streaming = !!enable;
++	if (state->streaming && sensor->awb_limited) {
++		sensor->awb_settled = false;
++		queue_delayed_work(system_freezable_wq, &sensor->awb_work,
++				   msecs_to_jiffies(OV5648_AWB_PERIOD_MS));
++	}
+ 	mutex_unlock(&sensor->mutex);
+ 
++	if (!enable)
++		cancel_delayed_work_sync(&sensor->awb_work);
++
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2453,6 +2808,7 @@ static int ov5648_probe(struct i2c_client *client)
+ 	struct v4l2_subdev *subdev;
+ 	struct media_pad *pad;
+ 	unsigned long rate;
++	unsigned int i;
+ 	int ret;
+ 
+ 	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
+@@ -2466,8 +2822,10 @@ static int ov5648_probe(struct i2c_client *client)
+ 
+ 	handle = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
+ 	if (!handle) {
+-		dev_err(dev, "unable to find endpoint node\n");
+-		return -EINVAL;
++		/* On ACPI systems the bridge code adds the endpoint later. */
++		return dev_err_probe(dev, has_acpi_companion(dev) ?
++				     -EPROBE_DEFER : -EINVAL,
++				     "unable to find endpoint node\n");
+ 	}
+ 
+ 	sensor->endpoint.bus_type = V4L2_MBUS_CSI2_DPHY;
+@@ -2529,7 +2887,12 @@ static int ov5648_probe(struct i2c_client *client)
+ 	}
+ 
+ 	rate = clk_get_rate(sensor->xvclk);
+-	if (rate != OV5648_XVCLK_RATE) {
++	for (i = 0; i < ARRAY_SIZE(ov5648_clock_configs); i++) {
++		if (rate == ov5648_clock_configs[i].xvclk_rate)
++			sensor->clock_config = &ov5648_clock_configs[i];
++	}
++
++	if (!sensor->clock_config) {
+ 		dev_err(dev, "clock rate %lu Hz is unsupported\n", rate);
+ 		ret = -EINVAL;
+ 		goto error_endpoint;
+@@ -2554,6 +2917,11 @@ static int ov5648_probe(struct i2c_client *client)
+ 
+ 	mutex_init(&sensor->mutex);
+ 
++	INIT_DELAYED_WORK(&sensor->awb_work, ov5648_awb_work);
++	sensor->awb_limited = has_acpi_companion(dev);
++	sensor->awb_red = ov5648_awb_points[2].red;
++	sensor->awb_blue = ov5648_awb_points[2].blue;
++
+ 	/* Sensor */
+ 
+ 	ret = ov5648_ctrls_init(sensor);
+@@ -2569,6 +2937,17 @@ static int ov5648_probe(struct i2c_client *client)
+ 	pm_runtime_enable(sensor->dev);
+ 	pm_runtime_set_suspended(sensor->dev);
+ 
++	/*
++	 * ACPI hands the device over powered on. One full cycle checks the chip
++	 * ID and leaves the sensor off.
++	 */
++	if (has_acpi_companion(dev)) {
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret)
++			goto error_pm;
++		pm_runtime_put_sync(dev);
++	}
++
+ 	/* V4L2 subdev register */
+ 
+ 	ret = v4l2_async_register_subdev_sensor(subdev);
+@@ -2601,6 +2980,7 @@ static void ov5648_remove(struct i2c_client *client)
+ 	struct ov5648_sensor *sensor = ov5648_subdev_sensor(subdev);
+ 
+ 	v4l2_async_unregister_subdev(subdev);
++	cancel_delayed_work_sync(&sensor->awb_work);
+ 	pm_runtime_disable(sensor->dev);
+ 	v4l2_ctrl_handler_free(&sensor->ctrls.handler);
+ 	mutex_destroy(&sensor->mutex);
+@@ -2618,10 +2998,17 @@ static const struct of_device_id ov5648_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, ov5648_of_match);
+ 
++static const struct acpi_device_id ov5648_acpi_match[] = {
++	{ "INT5648" },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, ov5648_acpi_match);
++
+ static struct i2c_driver ov5648_driver = {
+ 	.driver = {
+ 		.name = "ov5648",
+ 		.of_match_table = ov5648_of_match,
++		.acpi_match_table = ov5648_acpi_match,
+ 		.pm = &ov5648_pm_ops,
+ 	},
+ 	.probe = ov5648_probe,
+diff --git a/drivers/media/pci/intel/ipu-bridge.c b/drivers/media/pci/intel/ipu-bridge.c
+index a5e221f..5fc150a 100644
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -50,6 +50,8 @@
+ static const struct ipu_sensor_config ipu_supported_sensors[] = {
+ 	/* Himax HM11B1 */
+ 	IPU_SENSOR_CONFIG("HIMX11B1", 1, 384000000),
++	/* Himax HM2056 */
++	IPU_SENSOR_CONFIG("HIMX2056", 1, 153600000, 144000000),
+ 	/* Himax HM2170 */
+ 	IPU_SENSOR_CONFIG("HIMX2170", 1, 384000000),
+ 	/* Himax HM2172 */
+@@ -72,6 +74,8 @@ static const struct ipu_sensor_config ipu_supported_sensors[] = {
+ 	IPU_SENSOR_CONFIG("INT3537", 1, 437000000),
+ 	/* Lontium lt6911uxe */
+ 	IPU_SENSOR_CONFIG("INTC10C5", 0),
++	/* Omnivision OV5648 */
++	IPU_SENSOR_CONFIG("INT5648", 2, 168000000, 211200000),
+ 	/* Omnivision OV01A10 / OV01A1S */
+ 	IPU_SENSOR_CONFIG("OVTI01A0", 1, 400000000),
+ 	IPU_SENSOR_CONFIG("OVTI01AS", 1, 400000000),
+diff --git a/drivers/staging/media/atomisp/Makefile b/drivers/staging/media/atomisp/Makefile
+index 1d0fbe2..04c4629 100644
+--- a/drivers/staging/media/atomisp/Makefile
++++ b/drivers/staging/media/atomisp/Makefile
+@@ -15,6 +15,7 @@ atomisp = $(srctree)/drivers/staging/media/atomisp/
+ atomisp-objs += \
+ 	pci/atomisp_cmd.o \
+ 	pci/atomisp_compat_css20.o \
++	pci/atomisp_config.o \
+ 	pci/atomisp_csi2.o \
+ 	pci/atomisp_csi2_bridge.o \
+ 	pci/atomisp_fops.o \
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_cmd.c b/drivers/staging/media/atomisp/pci/atomisp_cmd.c
+index ae9c4dc..67e5ef6 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_cmd.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_cmd.c
+@@ -25,6 +25,7 @@
+ 
+ #include "atomisp_cmd.h"
+ #include "atomisp_common.h"
++#include "atomisp_config.h"
+ #include "atomisp_fops.h"
+ #include "atomisp_internal.h"
+ #include "atomisp_ioctl.h"
+@@ -75,8 +76,21 @@ struct camera_mipi_info *atomisp_to_sensor_mipi_info(struct v4l2_subdev *sd)
+  */
+ struct atomisp_video_pipe *atomisp_to_video_pipe(struct video_device *dev)
+ {
+-	return (struct atomisp_video_pipe *)
+-	       container_of(dev, struct atomisp_video_pipe, vdev);
++	struct atomisp_device *isp = video_get_drvdata(dev);
++
++	/* The video devices of all cameras share one pipe. */
++	return &isp->asd.video_out;
++}
++
++/* Index in isp->inputs of the camera that belongs to a video device */
++unsigned int atomisp_vdev_to_input(struct video_device *vdev)
++{
++	struct atomisp_device *isp = video_get_drvdata(vdev);
++
++	if (vdev == &isp->asd.video_out.vdev)
++		return 0;
++
++	return vdev - isp->camera_vdevs + 1;
+ }
+ 
+ static unsigned short atomisp_get_sensor_fps(struct atomisp_sub_device *asd)
+@@ -300,39 +314,37 @@ static void clear_isp_irq(enum hrt_isp_css_irq irq)
+ 
+ void atomisp_msi_irq_init(struct atomisp_device *isp)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	u32 msg32;
+ 	u16 msg16;
+ 
+-	pci_read_config_dword(pdev, PCI_MSI_CAPID, &msg32);
++	atomisp_config_read_dword(isp, PCI_MSI_CAPID, &msg32);
+ 	msg32 |= 1 << MSI_ENABLE_BIT;
+-	pci_write_config_dword(pdev, PCI_MSI_CAPID, msg32);
++	atomisp_config_write_dword(isp, PCI_MSI_CAPID, msg32);
+ 
+ 	msg32 = (1 << INTR_IER) | (1 << INTR_IIR);
+-	pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, msg32);
++	atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, msg32);
+ 
+-	pci_read_config_word(pdev, PCI_COMMAND, &msg16);
++	atomisp_config_read_word(isp, PCI_COMMAND, &msg16);
+ 	msg16 |= (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER |
+ 		  PCI_COMMAND_INTX_DISABLE);
+-	pci_write_config_word(pdev, PCI_COMMAND, msg16);
++	atomisp_config_write_word(isp, PCI_COMMAND, msg16);
+ }
+ 
+ void atomisp_msi_irq_uninit(struct atomisp_device *isp)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	u32 msg32;
+ 	u16 msg16;
+ 
+-	pci_read_config_dword(pdev, PCI_MSI_CAPID, &msg32);
++	atomisp_config_read_dword(isp, PCI_MSI_CAPID, &msg32);
+ 	msg32 &=  ~(1 << MSI_ENABLE_BIT);
+-	pci_write_config_dword(pdev, PCI_MSI_CAPID, msg32);
++	atomisp_config_write_dword(isp, PCI_MSI_CAPID, msg32);
+ 
+ 	msg32 = 0x0;
+-	pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, msg32);
++	atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, msg32);
+ 
+-	pci_read_config_word(pdev, PCI_COMMAND, &msg16);
++	atomisp_config_read_word(isp, PCI_COMMAND, &msg16);
+ 	msg16 &= ~(PCI_COMMAND_MASTER);
+-	pci_write_config_word(pdev, PCI_COMMAND, msg16);
++	atomisp_config_write_word(isp, PCI_COMMAND, msg16);
+ }
+ 
+ static void atomisp_sof_event(struct atomisp_sub_device *asd)
+@@ -423,12 +435,11 @@ static void print_csi_rx_errors(enum mipi_port_id port,
+ /* Clear irq reg */
+ static void clear_irq_reg(struct atomisp_device *isp)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	u32 msg_ret;
+ 
+-	pci_read_config_dword(pdev, PCI_INTERRUPT_CTRL, &msg_ret);
++	atomisp_config_read_dword(isp, PCI_INTERRUPT_CTRL, &msg_ret);
+ 	msg_ret |= 1 << INTR_IIR;
+-	pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, msg_ret);
++	atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, msg_ret);
+ }
+ 
+ /* interrupt handling function*/
+@@ -582,7 +593,7 @@ void atomisp_buffer_done(struct ia_css_frame *frame, enum vb2_buffer_state state
+ 
+ 	frame->vb.vb2_buf.timestamp = ktime_get_ns();
+ 	frame->vb.field = pipe->pix.field;
+-	frame->vb.sequence = atomic_read(&pipe->asd->sequence);
++	frame->vb.sequence = pipe->frame_sequence++;
+ 	list_del(&frame->queue);
+ 	if (state == VB2_BUF_STATE_DONE)
+ 		vb2_set_plane_payload(&frame->vb.vb2_buf, 0, pipe->pix.sizeimage);
+@@ -803,6 +814,7 @@ void atomisp_buf_done(struct atomisp_sub_device *asd, int error,
+ 
+ 		pipe->frame_config_id[i] = frame->isp_config_id;
+ 
++		atomisp_update_sensor_tuning(asd);
+ 		if (asd->params.css_update_params_needed) {
+ 			atomisp_apply_css_parameters(asd,
+ 						     &asd->params.css_param);
+@@ -865,7 +877,6 @@ void atomisp_assert_recovery_work(struct work_struct *work)
+ {
+ 	struct atomisp_device *isp = container_of(work, struct atomisp_device,
+ 						  assert_recovery_work);
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	unsigned long flags;
+ 	int ret;
+ 
+@@ -901,7 +912,7 @@ void atomisp_assert_recovery_work(struct work_struct *work)
+ 	clear_isp_irq(hrt_isp_css_irq_sp);
+ 
+ 	/* Set the SRSE to 3 before resetting */
+-	pci_write_config_dword(pdev, PCI_I_CONTROL,
++	atomisp_config_write_dword(isp, PCI_I_CONTROL,
+ 			       isp->saved_regs.i_control | MRFLD_PCI_I_CONTROL_SRSE_RESET_MASK);
+ 
+ 	/* reset ISP and restore its state */
+@@ -3543,7 +3554,7 @@ static void atomisp_fill_pix_format(struct v4l2_pix_format *f,
+ 	else
+ 		f->bytesperline = bytes;
+ 
+-	f->sizeimage = PAGE_ALIGN(height * bytes);
++	f->sizeimage = height * bytes;
+ 
+ 	if (f->field == V4L2_FIELD_ANY)
+ 		f->field = V4L2_FIELD_NONE;
+@@ -3894,7 +3905,7 @@ static inline int atomisp_set_sensor_mipi_to_isp(
+     enum atomisp_input_stream_id stream_id,
+     struct camera_mipi_info *mipi_info)
+ {
+-	struct v4l2_control ctrl;
++	s64 link_freq;
+ 	struct atomisp_device *isp = asd->isp;
+ 	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
+ 	const struct atomisp_in_fmt_conv *fc;
+@@ -3903,9 +3914,9 @@ static inline int atomisp_set_sensor_mipi_to_isp(
+ 	enum atomisp_input_format metadata_format = ATOMISP_INPUT_FORMAT_EMBEDDED;
+ 	u32 mipi_port, metadata_width = 0, metadata_height = 0;
+ 
+-	ctrl.id = V4L2_CID_LINK_FREQ;
+-	if (v4l2_g_ctrl(input->sensor->ctrl_handler, &ctrl) == 0)
+-		mipi_freq = ctrl.value;
++	link_freq = v4l2_get_link_freq(&input->sensor->entity.pads[0], 0, 0);
++	if (link_freq > 0)
++		mipi_freq = link_freq;
+ 
+ 	if (asd->stream_env[stream_id].isys_configs == 1) {
+ 		input_format =
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_cmd.h b/drivers/staging/media/atomisp/pci/atomisp_cmd.h
+index 82199dc..2705183 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_cmd.h
++++ b/drivers/staging/media/atomisp/pci/atomisp_cmd.h
+@@ -36,6 +36,7 @@ void dump_sp_dmem(struct atomisp_device *isp, unsigned int addr,
+ 		  unsigned int size);
+ struct camera_mipi_info *atomisp_to_sensor_mipi_info(struct v4l2_subdev *sd);
+ struct atomisp_video_pipe *atomisp_to_video_pipe(struct video_device *dev);
++unsigned int atomisp_vdev_to_input(struct video_device *vdev);
+ int atomisp_reset(struct atomisp_device *isp);
+ int atomisp_buffers_in_css(struct atomisp_video_pipe *pipe);
+ void atomisp_buffer_done(struct ia_css_frame *frame, enum vb2_buffer_state state);
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_compat_css20.c b/drivers/staging/media/atomisp/pci/atomisp_compat_css20.c
+index be5f37f..d4406b4 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_compat_css20.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_compat_css20.c
+@@ -387,7 +387,8 @@ static int __destroy_stream(struct atomisp_sub_device *asd,
+ 	}
+ 
+ 	if (stream_env->stream_state == CSS_STREAM_STARTED) {
+-		timeout = jiffies + msecs_to_jiffies(200);
++		/* The ISP finishes the current frame, sensors go down to 5 fps. */
++		timeout = jiffies + msecs_to_jiffies(500);
+ 		while (1) {
+ 			if (ia_css_stream_has_stopped(stream_env->stream))
+ 				break;
+@@ -811,9 +812,10 @@ int atomisp_css_irq_translate(struct atomisp_device *isp,
+ 
+ 	err = ia_css_irq_translate(infos);
+ 	if (err) {
+-		dev_warn(isp->dev,
+-			 "%s:failed to translate irq (err = %d,infos = %d)\n",
+-			 __func__, err, *infos);
++		/* Expected on chips where the GPU shares its interrupt. */
++		dev_dbg_ratelimited(isp->dev,
++				    "%s:failed to translate irq (err = %d,infos = %d)\n",
++				    __func__, err, *infos);
+ 		return -EINVAL;
+ 	}
+ 
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_config.c b/drivers/staging/media/atomisp/pci/atomisp_config.c
+new file mode 100644
+index 0000000..9b80151
+--- /dev/null
++++ b/drivers/staging/media/atomisp/pci/atomisp_config.c
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Access to the ISP configuration registers.
++ *
++ * Firmware can hide the ISP from the PCI bus and make it a function of the
++ * graphics device. The registers of the PCI configuration space are then
++ * reachable through the IOSF sideband, at the same offsets.
++ */
++#include <linux/pci.h>
++
++#include <asm/iosf_mbi.h>
++
++#include "atomisp_cmd.h"
++#include "atomisp_config.h"
++#include "atomisp_internal.h"
++#include "atomisp-regs.h"
++
++#define ATOMISP_IOSF_PORT	0x1c
++
++/*
++ * The graphics device delivers the interrupt when the ISP has no PCI
++ * function, so the message signalled interrupt registers must stay unused.
++ */
++static bool atomisp_config_is_pci_irq_reg(int reg)
++{
++	return reg == PCI_INTERRUPT_LINE ||
++	       (reg >= PCI_MSI_CAPID && reg < PCI_INTERRUPT_CTRL + 4);
++}
++
++static int atomisp_config_update(struct atomisp_device *isp, int reg, u32 mask, u32 val)
++{
++	int shift = (reg & 3) * 8;
++	u32 old;
++	int ret;
++
++	reg &= ~3;
++
++	ret = iosf_mbi_read(ATOMISP_IOSF_PORT, MBI_REG_READ, reg, &old);
++	if (ret)
++		return ret;
++
++	/* The status half of this register clears bits written as 1. */
++	if (reg == PCI_COMMAND)
++		old &= 0xffff;
++
++	old &= ~(mask << shift);
++	old |= val << shift;
++
++	return iosf_mbi_write(ATOMISP_IOSF_PORT, MBI_REG_WRITE, reg, old);
++}
++
++int atomisp_config_read_dword(struct atomisp_device *isp, int reg, u32 *val)
++{
++	if (isp->pdev)
++		return pci_read_config_dword(isp->pdev, reg, val);
++
++	return iosf_mbi_read(ATOMISP_IOSF_PORT, MBI_REG_READ, reg, val);
++}
++
++int atomisp_config_read_word(struct atomisp_device *isp, int reg, u16 *val)
++{
++	u32 tmp = 0;
++	int ret;
++
++	if (isp->pdev)
++		return pci_read_config_word(isp->pdev, reg, val);
++
++	ret = iosf_mbi_read(ATOMISP_IOSF_PORT, MBI_REG_READ, reg & ~3, &tmp);
++	*val = tmp >> ((reg & 3) * 8);
++	return ret;
++}
++
++int atomisp_config_read_byte(struct atomisp_device *isp, int reg, u8 *val)
++{
++	u32 tmp = 0;
++	int ret;
++
++	if (isp->pdev)
++		return pci_read_config_byte(isp->pdev, reg, val);
++
++	ret = iosf_mbi_read(ATOMISP_IOSF_PORT, MBI_REG_READ, reg & ~3, &tmp);
++	*val = tmp >> ((reg & 3) * 8);
++	return ret;
++}
++
++int atomisp_config_write_dword(struct atomisp_device *isp, int reg, u32 val)
++{
++	if (isp->pdev)
++		return pci_write_config_dword(isp->pdev, reg, val);
++
++	if (atomisp_config_is_pci_irq_reg(reg))
++		return 0;
++
++	return iosf_mbi_write(ATOMISP_IOSF_PORT, MBI_REG_WRITE, reg, val);
++}
++
++int atomisp_config_write_word(struct atomisp_device *isp, int reg, u16 val)
++{
++	if (isp->pdev)
++		return pci_write_config_word(isp->pdev, reg, val);
++
++	if (atomisp_config_is_pci_irq_reg(reg))
++		return 0;
++
++	return atomisp_config_update(isp, reg, 0xffff, val);
++}
++
++int atomisp_config_write_byte(struct atomisp_device *isp, int reg, u8 val)
++{
++	if (isp->pdev)
++		return pci_write_config_byte(isp->pdev, reg, val);
++
++	if (atomisp_config_is_pci_irq_reg(reg))
++		return 0;
++
++	return atomisp_config_update(isp, reg, 0xff, val);
++}
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_config.h b/drivers/staging/media/atomisp/pci/atomisp_config.h
+new file mode 100644
+index 0000000..9286d91
+--- /dev/null
++++ b/drivers/staging/media/atomisp/pci/atomisp_config.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Access to the ISP configuration registers.
++ */
++#ifndef __ATOMISP_CONFIG_H__
++#define __ATOMISP_CONFIG_H__
++
++#include <linux/types.h>
++
++struct atomisp_device;
++
++int atomisp_config_read_byte(struct atomisp_device *isp, int reg, u8 *val);
++int atomisp_config_read_word(struct atomisp_device *isp, int reg, u16 *val);
++int atomisp_config_read_dword(struct atomisp_device *isp, int reg, u32 *val);
++int atomisp_config_write_byte(struct atomisp_device *isp, int reg, u8 val);
++int atomisp_config_write_word(struct atomisp_device *isp, int reg, u16 val);
++int atomisp_config_write_dword(struct atomisp_device *isp, int reg, u32 val);
++
++#endif /* __ATOMISP_CONFIG_H__ */
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_csi2.c b/drivers/staging/media/atomisp/pci/atomisp_csi2.c
+index 95b9113..ca9a824 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_csi2.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_csi2.c
+@@ -288,7 +288,7 @@ static void atomisp_csi2_configure_isp2401(struct atomisp_sub_device *asd)
+ 	int dat_termen;
+ 	int dat_settle;
+ 
+-	struct v4l2_control ctrl;
++	s64 link_freq;
+ 	struct atomisp_device *isp = asd->isp;
+ 	int mipi_freq = 0;
+ 	enum atomisp_camera_port port;
+@@ -296,10 +296,9 @@ static void atomisp_csi2_configure_isp2401(struct atomisp_sub_device *asd)
+ 
+ 	port = isp->inputs[asd->input_curr].port;
+ 
+-	ctrl.id = V4L2_CID_LINK_FREQ;
+-	if (v4l2_g_ctrl
+-	    (isp->inputs[asd->input_curr].sensor->ctrl_handler, &ctrl) == 0)
+-		mipi_freq = ctrl.value;
++	link_freq = v4l2_get_link_freq(&isp->inputs[asd->input_curr].sensor->entity.pads[0], 0, 0);
++	if (link_freq > 0)
++		mipi_freq = link_freq;
+ 
+ 	clk_termen = atomisp_csi2_configure_calc(coeff_clk_termen, mipi_freq,
+ 						 TERMEN_DEFAULT);
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c b/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c
+index 2a90f86..adef5c9 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c
+@@ -360,6 +360,8 @@ static const struct acpi_device_id atomisp_sensor_configs[] = {
+ 	 * an i2c-client for the VCM, so it is disabled for now.
+ 	 */
+ 	ATOMISP_SENSOR_CONFIG("INT33BE", 2, false),	/* OV5693 */
++	ATOMISP_SENSOR_CONFIG("INT5648", 2, false),	/* OV5648 */
++	ATOMISP_SENSOR_CONFIG("HIMX2056", 1, false),	/* HM2056 */
+ 	{}
+ };
+ 
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_fops.c b/drivers/staging/media/atomisp/pci/atomisp_fops.c
+index c7aef06..040c85e 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_fops.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_fops.c
+@@ -508,10 +508,18 @@ static int atomisp_open(struct file *file)
+ 	atomisp_dev_init_struct(isp);
+ 	atomisp_subdev_init_struct(asd);
+ 
++	mutex_lock(&isp->media_dev.graph_mutex);
++	ret = atomisp_select_input(isp, atomisp_vdev_to_input(vdev));
++	mutex_unlock(&isp->media_dev.graph_mutex);
++	if (ret)
++		goto error_power;
++
+ 	pipe->users++;
+ 	mutex_unlock(&isp->mutex);
+ 	return 0;
+ 
++error_power:
++	pm_runtime_put_sync(vdev->v4l2_dev->dev);
+ error:
+ 	mutex_unlock(&isp->mutex);
+ 	v4l2_fh_release(file);
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_internal.h b/drivers/staging/media/atomisp/pci/atomisp_internal.h
+index 5a69580..fe5b1fd 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_internal.h
++++ b/drivers/staging/media/atomisp/pci/atomisp_internal.h
+@@ -114,6 +114,7 @@
+ #define SENSOR_ISP_PADS_NUM		2
+ 
+ struct atomisp_input_subdev {
++	const char *name;
+ 	enum atomisp_camera_port port;
+ 	u32 code; /* MEDIA_BUS_FMT_* */
+ 	bool binning_support;
+@@ -166,6 +167,9 @@ struct atomisp_regs {
+  */
+ struct atomisp_device {
+ 	struct device *dev;
++	/* NULL when the ISP is a function of the graphics device */
++	struct pci_dev *pdev;
++	int irq;
+ 	struct v4l2_device v4l2_dev;
+ 	struct media_device media_dev;
+ 	struct atomisp_sub_device asd;
+@@ -193,6 +197,11 @@ struct atomisp_device {
+ 	struct v4l2_subdev *sensor_subdevs[ATOMISP_CAMERA_NR_PORTS];
+ 	unsigned int input_cnt;
+ 	struct atomisp_input_subdev inputs[ATOM_ISP_MAX_INPUTS];
++	/*
++	 * Video devices of the second and further cameras. All cameras share
++	 * the ISP and the queue of asd.video_out, which is the first camera.
++	 */
++	struct video_device camera_vdevs[ATOMISP_CAMERA_NR_PORTS - 1];
+ 
+ 	struct atomisp_regs saved_regs;
+ 	struct atomisp_css_env css_env;
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_ioctl.c b/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
+index 2907ef2..5798e3e 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
+@@ -9,16 +9,19 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/pci.h>
++#include <linux/pm_runtime.h>
+ 
+ #include <media/v4l2-ioctl.h>
+ #include <media/v4l2-event.h>
+ 
+ #include "atomisp_cmd.h"
+ #include "atomisp_common.h"
++#include "atomisp_config.h"
+ #include "atomisp_fops.h"
+ #include "atomisp_internal.h"
+ #include "atomisp_ioctl.h"
+ #include "atomisp-regs.h"
++#include "ia_css_frame.h"
+ #include "atomisp_compat.h"
+ 
+ #include "sh_css_hrt.h"
+@@ -28,7 +31,6 @@
+ #include "irq.h"
+ 
+ static const char *DRIVER = "atomisp";	/* max size 15 */
+-static const char *CARD = "ATOM ISP";	/* max size 31 */
+ 
+ /*
+  * FIXME: ISP should not know beforehand all CIDs supported by sensor.
+@@ -365,10 +367,18 @@ static int atomisp_querycap(struct file *file, void *fh,
+ {
+ 	struct video_device *vdev = video_devdata(file);
+ 	struct atomisp_device *isp = video_get_drvdata(vdev);
++	unsigned int input = atomisp_vdev_to_input(vdev);
+ 
+ 	strscpy(cap->driver, DRIVER, sizeof(cap->driver));
+-	strscpy(cap->card, CARD, sizeof(cap->card));
+-	snprintf(cap->bus_info, sizeof(cap->bus_info), "PCI:%s", dev_name(isp->dev));
++	strscpy(cap->card, vdev->name, sizeof(cap->card));
++	/* Programs tell cameras apart by the bus_info. */
++	if (input)
++		snprintf(cap->bus_info, sizeof(cap->bus_info), "%s:%s.%u",
++			 isp->pdev ? "PCI" : "platform", dev_name(isp->dev),
++			 input);
++	else
++		snprintf(cap->bus_info, sizeof(cap->bus_info), "%s:%s",
++			 isp->pdev ? "PCI" : "platform", dev_name(isp->dev));
+ 
+ 	return 0;
+ }
+@@ -381,21 +391,14 @@ static int atomisp_enum_input(struct file *file, void *fh,
+ {
+ 	struct video_device *vdev = video_devdata(file);
+ 	struct atomisp_device *isp = video_get_drvdata(vdev);
+-	int index = input->index;
+-
+-	if (index >= isp->input_cnt)
+-		return -EINVAL;
++	unsigned int camera = atomisp_vdev_to_input(vdev);
+ 
+-	if (!isp->inputs[index].sensor)
++	if (input->index)
+ 		return -EINVAL;
+ 
+-	memset(input, 0, sizeof(struct v4l2_input));
+-	strscpy(input->name, isp->inputs[index].sensor->name,
++	strscpy(input->name, isp->inputs[camera].sensor->name,
+ 		sizeof(input->name));
+-
+ 	input->type = V4L2_INPUT_TYPE_CAMERA;
+-	input->index = index;
+-	input->reserved[1] = isp->inputs[index].port;
+ 
+ 	return 0;
+ }
+@@ -405,10 +408,7 @@ static int atomisp_enum_input(struct file *file, void *fh,
+  */
+ static int atomisp_g_input(struct file *file, void *fh, unsigned int *input)
+ {
+-	struct video_device *vdev = video_devdata(file);
+-	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
+-
+-	*input = asd->input_curr;
++	*input = 0;
+ 	return 0;
+ }
+ 
+@@ -425,26 +425,7 @@ static int atomisp_s_fmt_cap(struct file *file, void *fh,
+  */
+ static int atomisp_s_input(struct file *file, void *fh, unsigned int input)
+ {
+-	struct video_device *vdev = video_devdata(file);
+-	struct atomisp_device *isp = video_get_drvdata(vdev);
+-	struct atomisp_video_pipe *pipe = atomisp_to_video_pipe(vdev);
+-	int ret;
+-
+-	if (input >= isp->input_cnt)
+-		return -EINVAL;
+-
+-	if (!isp->inputs[input].sensor)
+-		return -EINVAL;
+-
+-	ret = atomisp_pipe_check(pipe, true);
+-	if (ret)
+-		return ret;
+-
+-	mutex_lock(&isp->media_dev.graph_mutex);
+-	ret = atomisp_select_input(isp, input);
+-	mutex_unlock(&isp->media_dev.graph_mutex);
+-
+-	return ret;
++	return input ? -EINVAL : 0;
+ }
+ 
+ /*
+@@ -532,11 +513,11 @@ static int atomisp_enum_framesizes(struct file *file, void *priv,
+ 	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
+ 	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
+ 	struct v4l2_subdev_frame_size_enum fse = {
+-		.index = fsize->index,
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+ 		.code = input->code,
+ 	};
+ 	struct v4l2_subdev_state *act_sd_state;
++	unsigned int width, valid_sizes = 0;
+ 	int ret;
+ 
+ 	if (!input->sensor)
+@@ -545,9 +526,19 @@ static int atomisp_enum_framesizes(struct file *file, void *priv,
+ 	if (input->crop_support)
+ 		return atomisp_enum_framesizes_crop(isp, fsize);
+ 
++	/*
++	 * Many applications expect lines without padding, skip sizes for which
++	 * the ISP adds padding.
++	 */
+ 	act_sd_state = v4l2_subdev_lock_and_get_active_state(input->sensor);
+-	ret = v4l2_subdev_call(input->sensor, pad, enum_frame_size,
+-			       act_sd_state, &fse);
++	do {
++		ret = v4l2_subdev_call(input->sensor, pad, enum_frame_size,
++				       act_sd_state, &fse);
++		fse.index++;
++		width = fse.max_width - pad_w;
++	} while (!ret && (width > 1920 ||
++			  ia_css_frame_pad_width(width, IA_CSS_FRAME_FORMAT_NV12) != width ||
++			  valid_sizes++ != fsize->index));
+ 	if (act_sd_state)
+ 		v4l2_subdev_unlock_state(act_sd_state);
+ 	if (ret)
+@@ -568,10 +559,10 @@ static int atomisp_enum_frameintervals(struct file *file, void *priv,
+ 	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
+ 	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
+ 	struct v4l2_subdev_frame_interval_enum fie = {
+-		.code = atomisp_in_fmt_conv[0].code,
++		.code = input->code,
+ 		.index = fival->index,
+-		.width = fival->width,
+-		.height = fival->height,
++		.width = fival->width + (input->crop_support ? 0 : pad_w),
++		.height = fival->height + (input->crop_support ? 0 : pad_h),
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+ 	};
+ 	struct v4l2_subdev_state *act_sd_state;
+@@ -856,12 +847,279 @@ static void atomisp_dma_burst_len_cfg(struct atomisp_sub_device *asd)
+ 		atomisp_css2_hw_store_32(DMA_BURST_SIZE_REG, 0x00);
+ }
+ 
++/*
++ * Color matrix for one light source. The light source is identified by the ratio
++ * of the blue and red white balance gains (1024 = 1.0).
++ */
++struct atomisp_tuning_matrix {
++	int ratio;
++	int yuv2rgb[9];			/* 2048 = 1.0 */
++};
++
++/* Gains that make white neutral for one light source (1024 = 1.0) */
++struct atomisp_tuning_white {
++	int red;
++	int blue;
++};
++
++#define ATOMISP_TUNING_MATRICES		4
++#define ATOMISP_TUNING_WHITES		7
++#define ATOMISP_TUNING_WHITE_STEPS	16
++#define ATOMISP_TUNING_FRACTION_BITS	11
++/* Read the white balance every few frames, it changes slowly. */
++#define ATOMISP_TUNING_FRAMES		5
++
++/*
++ * Picture settings per sensor. The matrices convert the YUV of the demosaic stage
++ * to RGB and include the color correction of the sensor, ordered by ratio.
++ */
++struct atomisp_sensor_tuning {
++	const char *name;
++	u32 black_level;		/* u0.16 */
++	struct atomisp_tuning_matrix matrices[ATOMISP_TUNING_MATRICES];
++	/*
++	 * Optional, for sensors whose automatic white balance is not limited to
++	 * known light sources. The ISP corrects the remaining difference.
++	 */
++	struct atomisp_tuning_white whites[ATOMISP_TUNING_WHITES];
++};
++
++static const struct atomisp_sensor_tuning atomisp_sensor_tunings[] = {
++	{
++		.name = "ov5648",
++		.black_level = 1024,
++		.matrices = {
++			{ 735, { 2048, -4803, 4503, 2048, 4605, -56, 2048, -4018, -3205 } },
++			{ 999, { 2048, -4789, 4364, 2048, 4484, -92, 2048, -4622, -3368 } },
++			{ 1572, { 2048, -3807, 3881, 2048, 4748, -467, 2048, -4666, -3856 } },
++			{ 2334, { 2048, -2514, 3732, 2048, 5348, -426, 2048, -5392, -4378 } },
++		},
++	},
++	{
++		.name = "hm2056",
++		.black_level = 749,
++		.matrices = {
++			{ 797, { 2048, -4722, 4030, 2048, 5667, 322, 2048, -4940, -4218 } },
++			{ 1293, { 2048, -5536, 4947, 2048, 6088, -163, 2048, -5540, -5607 } },
++			{ 1452, { 2048, -3924, 3961, 2048, 5532, -75, 2048, -6114, -5786 } },
++			{ 2106, { 2048, -543, 4096, 2048, 7418, 197, 2048, -7286, -8401 } },
++		},
++		.whites = {
++			{ 1708, 1084 },
++			{ 1649, 1172 },
++			{ 1533, 1344 },
++			{ 1351, 1591 },
++			{ 1263, 1691 },
++			{ 1039, 1872 },
++			{ 924, 1928 },
++		},
++	},
++};
++
++static const struct atomisp_sensor_tuning *
++atomisp_find_sensor_tuning(struct atomisp_sub_device *asd)
++{
++	const char *name = asd->isp->inputs[asd->input_curr].sensor->name;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(atomisp_sensor_tunings); i++)
++		if (str_has_prefix(name, atomisp_sensor_tunings[i].name))
++			return &atomisp_sensor_tunings[i];
++
++	return NULL;
++}
++
++/* Find the known light source closest to the white balance of the sensor. */
++static struct atomisp_tuning_white
++atomisp_tuning_find_white(const struct atomisp_tuning_white *w, int red, int blue)
++{
++	struct atomisp_tuning_white best = w[0];
++	int best_distance = INT_MAX;
++	int i, n, f, r, b, dr, db;
++
++	for (i = 0; i <= (ATOMISP_TUNING_WHITES - 1) * ATOMISP_TUNING_WHITE_STEPS; i++) {
++		n = min(i / ATOMISP_TUNING_WHITE_STEPS, ATOMISP_TUNING_WHITES - 2);
++		f = i - n * ATOMISP_TUNING_WHITE_STEPS;
++		r = w[n].red + (w[n + 1].red - w[n].red) * f / ATOMISP_TUNING_WHITE_STEPS;
++		b = w[n].blue + (w[n + 1].blue - w[n].blue) * f / ATOMISP_TUNING_WHITE_STEPS;
++		dr = clamp(red * 1024 / r - 1024, -4096, 4096);
++		db = clamp(blue * 1024 / b - 1024, -4096, 4096);
++		if (dr * dr + db * db < best_distance) {
++			best_distance = dr * dr + db * db;
++			best.red = r;
++			best.blue = b;
++		}
++	}
++
++	return best;
++}
++
++/* Let the ISP correct the white balance of the sensor from red, blue to white. */
++static void atomisp_tuning_set_white(struct atomisp_sub_device *asd,
++				     struct atomisp_tuning_white white, int red,
++				     int blue)
++{
++	struct atomisp_css_params *css_param = &asd->params.css_param;
++	struct atomisp_parameters *flag = &css_param->update_flag;
++	struct ia_css_wb_config wb = {
++		.integer_bits = 1,
++		.gr = 32768,
++		.gb = 32768,
++	};
++
++	if (flag->wb_config && memcmp(&css_param->wb_config, &asd->tuning_wb,
++				      sizeof(asd->tuning_wb)))
++		return;
++
++	wb.r = clamp(32768 * white.red / red, 0, 65535);
++	wb.b = clamp(32768 * white.blue / blue, 0, 65535);
++	if (flag->wb_config && !memcmp(&wb, &asd->tuning_wb, sizeof(wb)))
++		return;
++
++	css_param->wb_config = wb;
++	asd->tuning_wb = wb;
++	flag->wb_config = (struct atomisp_wb_config *)&css_param->wb_config;
++	asd->params.css_update_params_needed = true;
++}
++
++static int atomisp_white_balance_ratio(struct atomisp_sub_device *asd,
++				       const struct atomisp_sensor_tuning *t)
++{
++	struct v4l2_ctrl_handler *handler =
++		asd->isp->inputs[asd->input_curr].sensor->ctrl_handler;
++	struct v4l2_ctrl *red = v4l2_ctrl_find(handler, V4L2_CID_RED_BALANCE);
++	struct v4l2_ctrl *blue = v4l2_ctrl_find(handler, V4L2_CID_BLUE_BALANCE);
++	struct atomisp_tuning_white white;
++	int r, b;
++
++	if (!red || !blue)
++		return 1024;
++
++	r = max(v4l2_ctrl_g_ctrl(red), 1);
++	b = max(v4l2_ctrl_g_ctrl(blue), 1);
++	if (!t->whites[0].red)
++		return b * 1024 / r;
++
++	white = atomisp_tuning_find_white(t->whites, r, b);
++	atomisp_tuning_set_white(asd, white, r, b);
++
++	return white.blue * 1024 / white.red;
++}
++
++/*
++ * Set the color matrix for the current white balance of the sensor. A matrix set
++ * with ATOMISP_IOC_S_PARAMETERS stays in place.
++ */
++static void atomisp_tuning_set_matrix(struct atomisp_sub_device *asd,
++				      const struct atomisp_sensor_tuning *t)
++{
++	struct atomisp_css_params *css_param = &asd->params.css_param;
++	struct atomisp_parameters *flag = &css_param->update_flag;
++	const struct atomisp_tuning_matrix *m = t->matrices;
++	struct ia_css_cc_config *cc = &css_param->yuv2rgb_cc_config;
++	int ratio, range, pos;
++	unsigned int i;
++
++	if (flag->yuv2rgb_cc_config &&
++	    memcmp(cc, &asd->tuning_matrix, sizeof(*cc)))
++		return;
++
++	ratio = clamp(atomisp_white_balance_ratio(asd, t), m[0].ratio,
++		      m[ATOMISP_TUNING_MATRICES - 1].ratio);
++	/* Ignore changes below 1.5 percent. */
++	if (flag->yuv2rgb_cc_config &&
++	    abs(ratio - asd->tuning_ratio) * 64 < asd->tuning_ratio)
++		return;
++
++	while (ratio > m[1].ratio)
++		m++;
++	range = m[1].ratio - m[0].ratio;
++	pos = ratio - m[0].ratio;
++
++	cc->fraction_bits = ATOMISP_TUNING_FRACTION_BITS;
++	for (i = 0; i < ARRAY_SIZE(m->yuv2rgb); i++)
++		cc->matrix[i] = m[0].yuv2rgb[i] +
++			(m[1].yuv2rgb[i] - m[0].yuv2rgb[i]) * pos / range;
++
++	asd->tuning_matrix = *cc;
++	asd->tuning_ratio = ratio;
++	flag->yuv2rgb_cc_config = (struct atomisp_cc_config *)cc;
++	asd->params.css_update_params_needed = true;
++}
++
++/* Called for every finished frame, with isp->mutex held. */
++void atomisp_update_sensor_tuning(struct atomisp_sub_device *asd)
++{
++	const struct atomisp_sensor_tuning *t;
++
++	if (++asd->tuning_frames < ATOMISP_TUNING_FRAMES)
++		return;
++
++	asd->tuning_frames = 0;
++	t = atomisp_find_sensor_tuning(asd);
++	if (t)
++		atomisp_tuning_set_matrix(asd, t);
++}
++
++/* Settings made with ATOMISP_IOC_S_PARAMETERS take precedence. */
++static void atomisp_apply_sensor_tuning(struct atomisp_sub_device *asd)
++{
++	struct atomisp_css_params *css_param = &asd->params.css_param;
++	struct atomisp_parameters *flag = &css_param->update_flag;
++	const struct atomisp_sensor_tuning *t = atomisp_find_sensor_tuning(asd);
++
++	if (!t)
++		return;
++
++	if (!flag->ob_config) {
++		css_param->ob_config = (struct ia_css_ob_config) {
++			.mode = IA_CSS_OB_MODE_FIXED,
++			.level_gr = t->black_level,
++			.level_r = t->black_level,
++			.level_b = t->black_level,
++			.level_gb = t->black_level,
++		};
++		flag->ob_config = (struct atomisp_ob_config *)&css_param->ob_config;
++	}
++
++	atomisp_tuning_set_matrix(asd, t);
++
++	/* The default false color reduction removes all weak colors. */
++	if (!flag->ecd_config) {
++		css_param->ecd_config = (struct ia_css_ecd_config) {
++			.zip_strength = 5461,
++		};
++		flag->ecd_config = (struct atomisp_ecd_config *)&css_param->ecd_config;
++	}
++
++	asd->params.css_update_params_needed = true;
++}
++
++/*
++ * Sensors with runtime PM drive undefined levels on the CSI-2 lanes while they
++ * power up. The ISP firmware stalls when the receiver sees these, so keep the
++ * sensor powered from before the receiver is enabled until after it is stopped.
++ */
++static int atomisp_sensor_get(struct atomisp_sub_device *asd)
++{
++	struct device *dev = asd->isp->inputs[asd->input_curr].sensor->dev;
++
++	return dev ? pm_runtime_resume_and_get(dev) : 0;
++}
++
++static void atomisp_sensor_put(struct atomisp_sub_device *asd)
++{
++	struct device *dev = asd->isp->inputs[asd->input_curr].sensor->dev;
++
++	if (dev)
++		pm_runtime_put(dev);
++}
++
+ static void atomisp_stop_stream(struct atomisp_video_pipe *pipe,
+ 				bool stop_sensor, enum vb2_buffer_state state)
+ {
+ 	struct atomisp_sub_device *asd = pipe->asd;
+ 	struct atomisp_device *isp = asd->isp;
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	unsigned long flags;
+ 	int ret;
+ 
+@@ -886,7 +1144,7 @@ static void atomisp_stop_stream(struct atomisp_video_pipe *pipe,
+ 	/* Disable the CSI interface on ANN B0/K0 */
+ 	if (isp->media_dev.hw_revision >= ((ATOMISP_HW_REVISION_ISP2401 <<
+ 					    ATOMISP_HW_REVISION_SHIFT) | ATOMISP_HW_STEPPING_B0)) {
+-		pci_write_config_word(pdev, MRFLD_PCI_CSI_CONTROL,
++		atomisp_config_write_word(isp, MRFLD_PCI_CSI_CONTROL,
+ 				      isp->saved_regs.csi_control & ~MRFLD_PCI_CSI_CONTROL_CSI_READY);
+ 	}
+ 
+@@ -898,7 +1156,7 @@ static void atomisp_stop_stream(struct atomisp_video_pipe *pipe,
+ 	 * Streams have already been destroyed by atomisp_css_stop().
+ 	 * Disable PUNIT/ISP acknowledge/handshake - SRSE=3 and then reset.
+ 	 */
+-	pci_write_config_dword(pdev, PCI_I_CONTROL,
++	atomisp_config_write_dword(isp, PCI_I_CONTROL,
+ 			       isp->saved_regs.i_control | MRFLD_PCI_I_CONTROL_SRSE_RESET_MASK);
+ 	atomisp_reset(isp);
+ 
+@@ -909,6 +1167,7 @@ static void atomisp_stop_stream(struct atomisp_video_pipe *pipe,
+ 	if (ret)
+ 		dev_warn(isp->dev, "Recreating streams failed: %d\n", ret);
+ 
++	atomisp_sensor_put(asd);
+ 	media_pipeline_stop(&asd->video_out.vdev.entity.pads[0]);
+ }
+ 
+@@ -917,7 +1176,6 @@ int atomisp_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 	struct atomisp_video_pipe *pipe = vq_to_pipe(vq);
+ 	struct atomisp_sub_device *asd = pipe->asd;
+ 	struct atomisp_device *isp = asd->isp;
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	unsigned long irqflags;
+ 	int ret;
+ 
+@@ -946,12 +1204,21 @@ int atomisp_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 		goto out_unlock;
+ 	}
+ 
++	ret = atomisp_sensor_get(asd);
++	if (ret) {
++		dev_err(isp->dev, "Powering the sensor failed: %d\n", ret);
++		atomisp_flush_video_pipe(pipe, VB2_BUF_STATE_QUEUED, true);
++		media_pipeline_stop(&asd->video_out.vdev.entity.pads[0]);
++		goto out_unlock;
++	}
++
+ 	/* Input system HW workaround */
+ 	atomisp_dma_burst_len_cfg(asd);
+ 
+ 	/* Invalidate caches. FIXME: should flush only necessary buffers */
+ 	wbinvd();
+ 
++	atomisp_apply_sensor_tuning(asd);
+ 	if (asd->params.css_update_params_needed) {
+ 		atomisp_apply_css_parameters(asd, &asd->params.css_param);
+ 		if (asd->params.css_param.update_flag.dz_config)
+@@ -965,6 +1232,7 @@ int atomisp_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 
+ 	ret = atomisp_css_start(asd);
+ 	if (ret) {
++		atomisp_sensor_put(asd);
+ 		atomisp_flush_video_pipe(pipe, VB2_BUF_STATE_QUEUED, true);
+ 		media_pipeline_stop(&asd->video_out.vdev.entity.pads[0]);
+ 		goto out_unlock;
+@@ -974,6 +1242,7 @@ int atomisp_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 	asd->streaming = true;
+ 	spin_unlock_irqrestore(&isp->lock, irqflags);
+ 	atomic_set(&asd->sof_count, 0);
++	pipe->frame_sequence = 0;
+ 	atomic_set(&asd->sequence, 0);
+ 	atomic_set(&asd->sequence_temp, 0);
+ 
+@@ -997,7 +1266,7 @@ int atomisp_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 	/* Enable the CSI interface on ANN B0/K0 */
+ 	if (isp->media_dev.hw_revision >= ((ATOMISP_HW_REVISION_ISP2401 <<
+ 					    ATOMISP_HW_REVISION_SHIFT) | ATOMISP_HW_STEPPING_B0)) {
+-		pci_write_config_word(pdev, MRFLD_PCI_CSI_CONTROL,
++		atomisp_config_write_word(isp, MRFLD_PCI_CSI_CONTROL,
+ 				      isp->saved_regs.csi_control | MRFLD_PCI_CSI_CONTROL_CSI_READY);
+ 	}
+ 
+@@ -1354,11 +1623,15 @@ static int atomisp_s_parm(struct file *file, void *fh,
+ 	return rval == -ENOIOCTLCMD ? 0 : rval;
+ }
+ 
++static bool tuning;
++module_param(tuning, bool, 0644);
++MODULE_PARM_DESC(tuning, "let root change ISP picture settings (default:false)");
++
+ static long atomisp_vidioc_default(struct file *file, void *fh,
+ 				   bool valid_prio, unsigned int cmd, void *arg)
+ {
+-	/* Disable all private IOCTLs for now! */
+-	if (cmd)
++	/* All private IOCTLs are disabled, except for picture tuning by root. */
++	if (cmd != ATOMISP_IOC_S_PARAMETERS || !tuning || !capable(CAP_SYS_ADMIN))
+ 		return -EINVAL;
+ 
+ 	struct video_device *vdev = video_devdata(file);
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_ioctl.h b/drivers/staging/media/atomisp/pci/atomisp_ioctl.h
+index 57f608f..a8896a8 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_ioctl.h
++++ b/drivers/staging/media/atomisp/pci/atomisp_ioctl.h
+@@ -23,6 +23,8 @@ atomisp_format_bridge *atomisp_get_format_bridge(unsigned int pixelformat);
+ const struct
+ atomisp_format_bridge *atomisp_get_format_bridge_from_mbus(u32 mbus_code);
+ 
++void atomisp_update_sensor_tuning(struct atomisp_sub_device *asd);
++
+ int atomisp_pipe_check(struct atomisp_video_pipe *pipe, bool streaming_ok);
+ 
+ int atomisp_alloc_css_stat_bufs(struct atomisp_sub_device *asd,
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_subdev.h b/drivers/staging/media/atomisp/pci/atomisp_subdev.h
+index e1d0168..e9ab843 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_subdev.h
++++ b/drivers/staging/media/atomisp/pci/atomisp_subdev.h
+@@ -81,6 +81,9 @@ struct atomisp_video_pipe {
+ 	 */
+ 	unsigned int frame_request_config_id[VIDEO_MAX_FRAME];
+ 	struct atomisp_css_params_with_list *frame_params[VIDEO_MAX_FRAME];
++
++	/* Number of the next frame */
++	unsigned int frame_sequence;
+ };
+ 
+ #define vq_to_pipe(queue) \
+@@ -292,6 +295,12 @@ struct atomisp_sub_device {
+ 
+ 	unsigned int preview_exp_id;
+ 	unsigned int postview_exp_id;
++
++	/* Color matrix chosen by the driver and the white balance it is for */
++	struct ia_css_cc_config tuning_matrix;
++	struct ia_css_wb_config tuning_wb;
++	int tuning_ratio;
++	unsigned int tuning_frames;
+ };
+ 
+ extern const struct atomisp_in_fmt_conv atomisp_in_fmt_conv[];
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_v4l2.c b/drivers/staging/media/atomisp/pci/atomisp_v4l2.c
+index 900a675..57ca8a8 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_v4l2.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_v4l2.c
+@@ -15,15 +15,19 @@
+ #include <linux/delay.h>
+ #include <linux/dmi.h>
+ #include <linux/interrupt.h>
++#include <linux/platform_device.h>
+ #include <linux/bits.h>
+ #include <media/v4l2-fwnode.h>
+ 
+ #include <asm/iosf_mbi.h>
+ 
++#include <drm/intel/intel_isp.h>
++
+ #include "../../include/linux/atomisp_gmin_platform.h"
+ 
+ #include "atomisp_cmd.h"
+ #include "atomisp_common.h"
++#include "atomisp_config.h"
+ #include "atomisp_fops.h"
+ #include "atomisp_ioctl.h"
+ #include "atomisp_internal.h"
+@@ -43,6 +47,11 @@
+ /* G-Min addition: pull this in from intel_mid_pm.h */
+ #define CSTATE_EXIT_LATENCY_C1  1
+ 
++static bool gfx_power_off = true;
++module_param(gfx_power_off, bool, 0644);
++MODULE_PARM_DESC(gfx_power_off,
++		 "power the ISP off when idle if it is part of the graphics device (default:true)");
++
+ /* cross component debug message flag */
+ int dbg_level;
+ module_param(dbg_level, int, 0644);
+@@ -342,27 +351,26 @@ void atomisp_video_unregister(struct atomisp_video_pipe *video)
+ 
+ static int atomisp_save_iunit_reg(struct atomisp_device *isp)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 
+ 	dev_dbg(isp->dev, "%s\n", __func__);
+ 
+-	pci_read_config_word(pdev, PCI_COMMAND, &isp->saved_regs.pcicmdsts);
++	atomisp_config_read_word(isp, PCI_COMMAND, &isp->saved_regs.pcicmdsts);
+ 	/* isp->saved_regs.ispmmadr is set from the atomisp_pci_probe() */
+-	pci_read_config_dword(pdev, PCI_MSI_CAPID, &isp->saved_regs.msicap);
+-	pci_read_config_dword(pdev, PCI_MSI_ADDR, &isp->saved_regs.msi_addr);
+-	pci_read_config_word(pdev, PCI_MSI_DATA,  &isp->saved_regs.msi_data);
+-	pci_read_config_byte(pdev, PCI_INTERRUPT_LINE, &isp->saved_regs.intr);
+-	pci_read_config_dword(pdev, PCI_INTERRUPT_CTRL, &isp->saved_regs.interrupt_control);
++	atomisp_config_read_dword(isp, PCI_MSI_CAPID, &isp->saved_regs.msicap);
++	atomisp_config_read_dword(isp, PCI_MSI_ADDR, &isp->saved_regs.msi_addr);
++	atomisp_config_read_word(isp, PCI_MSI_DATA,  &isp->saved_regs.msi_data);
++	atomisp_config_read_byte(isp, PCI_INTERRUPT_LINE, &isp->saved_regs.intr);
++	atomisp_config_read_dword(isp, PCI_INTERRUPT_CTRL, &isp->saved_regs.interrupt_control);
+ 
+-	pci_read_config_dword(pdev, MRFLD_PCI_PMCS, &isp->saved_regs.pmcs);
++	atomisp_config_read_dword(isp, MRFLD_PCI_PMCS, &isp->saved_regs.pmcs);
+ 	/* Ensure read/write combining is enabled. */
+-	pci_read_config_dword(pdev, PCI_I_CONTROL, &isp->saved_regs.i_control);
++	atomisp_config_read_dword(isp, PCI_I_CONTROL, &isp->saved_regs.i_control);
+ 	isp->saved_regs.i_control |=
+ 	    MRFLD_PCI_I_CONTROL_ENABLE_READ_COMBINING |
+ 	    MRFLD_PCI_I_CONTROL_ENABLE_WRITE_COMBINING;
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_ACCESS_CTRL_VIOL,
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_ACCESS_CTRL_VIOL,
+ 			      &isp->saved_regs.csi_access_viol);
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_RCOMP_CONTROL,
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_RCOMP_CONTROL,
+ 			      &isp->saved_regs.csi_rcomp_config);
+ 	/*
+ 	 * Hardware bugs require setting CSI_HS_OVR_CLK_GATE_ON_UPDATE.
+@@ -373,9 +381,9 @@ static int atomisp_save_iunit_reg(struct atomisp_device *isp)
+ 	 * For both issues, setting this bit is a workaround.
+ 	 */
+ 	isp->saved_regs.csi_rcomp_config |= MRFLD_PCI_CSI_HS_OVR_CLK_GATE_ON_UPDATE;
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_AFE_TRIM_CONTROL,
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_AFE_TRIM_CONTROL,
+ 			      &isp->saved_regs.csi_afe_dly);
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_CONTROL,
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_CONTROL,
+ 			      &isp->saved_regs.csi_control);
+ 	if (isp->media_dev.hw_revision >=
+ 	    (ATOMISP_HW_REVISION_ISP2401 << ATOMISP_HW_REVISION_SHIFT))
+@@ -386,44 +394,43 @@ static int atomisp_save_iunit_reg(struct atomisp_device *isp)
+ 	if (IS_CHT && (isp->media_dev.hw_revision >= ((ATOMISP_HW_REVISION_ISP2401 <<
+ 		       ATOMISP_HW_REVISION_SHIFT) | ATOMISP_HW_STEPPING_B0)))
+ 		isp->saved_regs.csi_control |= MRFLD_PCI_CSI_CONTROL_CSI_READY;
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_AFE_RCOMP_CONTROL,
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_AFE_RCOMP_CONTROL,
+ 			      &isp->saved_regs.csi_afe_rcomp_config);
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_AFE_HS_CONTROL,
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_AFE_HS_CONTROL,
+ 			      &isp->saved_regs.csi_afe_hs_control);
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_DEADLINE_CONTROL,
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_DEADLINE_CONTROL,
+ 			      &isp->saved_regs.csi_deadline_control);
+ 	return 0;
+ }
+ 
+ static int atomisp_restore_iunit_reg(struct atomisp_device *isp)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 
+ 	dev_dbg(isp->dev, "%s\n", __func__);
+ 
+-	pci_write_config_word(pdev, PCI_COMMAND, isp->saved_regs.pcicmdsts);
+-	pci_write_config_dword(pdev, PCI_BASE_ADDRESS_0, isp->saved_regs.ispmmadr);
+-	pci_write_config_dword(pdev, PCI_MSI_CAPID, isp->saved_regs.msicap);
+-	pci_write_config_dword(pdev, PCI_MSI_ADDR, isp->saved_regs.msi_addr);
+-	pci_write_config_word(pdev, PCI_MSI_DATA, isp->saved_regs.msi_data);
+-	pci_write_config_byte(pdev, PCI_INTERRUPT_LINE, isp->saved_regs.intr);
+-	pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, isp->saved_regs.interrupt_control);
+-	pci_write_config_dword(pdev, PCI_I_CONTROL, isp->saved_regs.i_control);
+-
+-	pci_write_config_dword(pdev, MRFLD_PCI_PMCS, isp->saved_regs.pmcs);
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_ACCESS_CTRL_VIOL,
++	atomisp_config_write_word(isp, PCI_COMMAND, isp->saved_regs.pcicmdsts);
++	atomisp_config_write_dword(isp, PCI_BASE_ADDRESS_0, isp->saved_regs.ispmmadr);
++	atomisp_config_write_dword(isp, PCI_MSI_CAPID, isp->saved_regs.msicap);
++	atomisp_config_write_dword(isp, PCI_MSI_ADDR, isp->saved_regs.msi_addr);
++	atomisp_config_write_word(isp, PCI_MSI_DATA, isp->saved_regs.msi_data);
++	atomisp_config_write_byte(isp, PCI_INTERRUPT_LINE, isp->saved_regs.intr);
++	atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, isp->saved_regs.interrupt_control);
++	atomisp_config_write_dword(isp, PCI_I_CONTROL, isp->saved_regs.i_control);
++
++	atomisp_config_write_dword(isp, MRFLD_PCI_PMCS, isp->saved_regs.pmcs);
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_ACCESS_CTRL_VIOL,
+ 			       isp->saved_regs.csi_access_viol);
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_RCOMP_CONTROL,
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_RCOMP_CONTROL,
+ 			       isp->saved_regs.csi_rcomp_config);
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_AFE_TRIM_CONTROL,
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_AFE_TRIM_CONTROL,
+ 			       isp->saved_regs.csi_afe_dly);
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_CONTROL,
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_CONTROL,
+ 			       isp->saved_regs.csi_control);
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_AFE_RCOMP_CONTROL,
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_AFE_RCOMP_CONTROL,
+ 			       isp->saved_regs.csi_afe_rcomp_config);
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_AFE_HS_CONTROL,
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_AFE_HS_CONTROL,
+ 			       isp->saved_regs.csi_afe_hs_control);
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_DEADLINE_CONTROL,
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_DEADLINE_CONTROL,
+ 			       isp->saved_regs.csi_deadline_control);
+ 
+ 	/*
+@@ -439,23 +446,29 @@ static int atomisp_restore_iunit_reg(struct atomisp_device *isp)
+ 
+ static int atomisp_mrfld_pre_power_down(struct atomisp_device *isp)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	u32 irq;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&isp->lock, flags);
+ 
++	/* There is no PCI interrupt to drain in this case. */
++	if (!isp->pdev) {
++		atomisp_css2_hw_store_32(MRFLD_INTR_ENABLE_REG, 0x0);
++		atomisp_css2_hw_store_32(MRFLD_INTR_CLEAR_REG, 0xFFFFFFFF);
++		goto done;
++	}
++
+ 	/*
+ 	 * MRFLD HAS requirement: cannot power off i-unit if
+ 	 * ISP has IRQ not serviced.
+ 	 * So, here we need to check if there is any pending
+ 	 * IRQ, if so, waiting for it to be served
+ 	 */
+-	pci_read_config_dword(pdev, PCI_INTERRUPT_CTRL, &irq);
++	atomisp_config_read_dword(isp, PCI_INTERRUPT_CTRL, &irq);
+ 	irq &= BIT(INTR_IIR);
+-	pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, irq);
++	atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, irq);
+ 
+-	pci_read_config_dword(pdev, PCI_INTERRUPT_CTRL, &irq);
++	atomisp_config_read_dword(isp, PCI_INTERRUPT_CTRL, &irq);
+ 	if (!(irq & BIT(INTR_IIR)))
+ 		goto done;
+ 
+@@ -468,11 +481,11 @@ static int atomisp_mrfld_pre_power_down(struct atomisp_device *isp)
+ 		spin_unlock_irqrestore(&isp->lock, flags);
+ 		return -EAGAIN;
+ 	} else {
+-		pci_read_config_dword(pdev, PCI_INTERRUPT_CTRL, &irq);
++		atomisp_config_read_dword(isp, PCI_INTERRUPT_CTRL, &irq);
+ 		irq &= BIT(INTR_IIR);
+-		pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, irq);
++		atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, irq);
+ 
+-		pci_read_config_dword(pdev, PCI_INTERRUPT_CTRL, &irq);
++		atomisp_config_read_dword(isp, PCI_INTERRUPT_CTRL, &irq);
+ 		if (!(irq & BIT(INTR_IIR))) {
+ 			atomisp_css2_hw_store_32(MRFLD_INTR_ENABLE_REG, 0x0);
+ 			goto done;
+@@ -491,9 +504,9 @@ static int atomisp_mrfld_pre_power_down(struct atomisp_device *isp)
+ 	 * to IIR. It could block subsequent interrupt messages.
+ 	 * HW sighting:4568410.
+ 	 */
+-	pci_read_config_dword(pdev, PCI_INTERRUPT_CTRL, &irq);
++	atomisp_config_read_dword(isp, PCI_INTERRUPT_CTRL, &irq);
+ 	irq &= ~BIT(INTR_IER);
+-	pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, irq);
++	atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, irq);
+ 
+ 	atomisp_msi_irq_uninit(isp);
+ 	atomisp_freq_scaling(isp, ATOMISP_DFS_MODE_LOW, true);
+@@ -522,7 +535,6 @@ static void punit_ddr_dvfs_enable(bool enable)
+ 
+ static int atomisp_mrfld_power(struct atomisp_device *isp, bool enable)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	unsigned long timeout;
+ 	u32 val = enable ? MRFLD_ISPSSPM0_IUNIT_POWER_ON :
+ 			   MRFLD_ISPSSPM0_IUNIT_POWER_OFF;
+@@ -558,7 +570,8 @@ static int atomisp_mrfld_power(struct atomisp_device *isp, bool enable)
+ 		tmp = (tmp >> MRFLD_ISPSSPM0_ISPSSS_OFFSET) & MRFLD_ISPSSPM0_ISPSSC_MASK;
+ 		if (tmp == val) {
+ 			trace_ipu_cstate(enable);
+-			pdev->current_state = enable ? PCI_D0 : PCI_D3cold;
++			if (isp->pdev)
++				isp->pdev->current_state = enable ? PCI_D0 : PCI_D3cold;
+ 			return 0;
+ 		}
+ 
+@@ -573,15 +586,26 @@ static int atomisp_mrfld_power(struct atomisp_device *isp, bool enable)
+ 	return -EBUSY;
+ }
+ 
++/* The interrupt passes through the display engine, which has to stay powered. */
++static void atomisp_gfx_display_power(struct atomisp_device *isp, bool on)
++{
++	struct intel_isp_pdata *pdata;
++
++	if (isp->pdev)
++		return;
++
++	pdata = dev_get_platdata(isp->dev);
++	pdata->set_display_power(pdata->display, on);
++}
++
+ int atomisp_power_off(struct device *dev)
+ {
+ 	struct atomisp_device *isp = dev_get_drvdata(dev);
+-	struct pci_dev *pdev = to_pci_dev(dev);
+ 	int ret;
+ 	u32 reg;
+ 
+ 	if (isp->pm_only) {
+-		pci_write_config_dword(pdev, PCI_INTERRUPT_CTRL, 0);
++		atomisp_config_write_dword(isp, PCI_INTERRUPT_CTRL, 0);
+ 	} else {
+ 		atomisp_css_uninit(isp);
+ 
+@@ -595,13 +619,22 @@ int atomisp_power_off(struct device *dev)
+ 	 * MRFLD HW design need all CSI ports are disabled before
+ 	 * powering down the IUNIT.
+ 	 */
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_CONTROL, &reg);
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_CONTROL, &reg);
+ 	reg |= MRFLD_ALL_CSI_PORTS_OFF_MASK;
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_CONTROL, reg);
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_CONTROL, reg);
+ 
+ 	cpu_latency_qos_update_request(&isp->pm_qos, PM_QOS_DEFAULT_VALUE);
+-	pci_save_state(pdev);
+-	return atomisp_mrfld_power(isp, false);
++	if (isp->pdev)
++		pci_save_state(isp->pdev);
++
++	if (isp->pdev || gfx_power_off) {
++		ret = atomisp_mrfld_power(isp, false);
++		if (ret)
++			return ret;
++	}
++
++	atomisp_gfx_display_power(isp, false);
++	return 0;
+ }
+ 
+ int atomisp_power_on(struct device *dev)
+@@ -610,11 +643,16 @@ int atomisp_power_on(struct device *dev)
+ 				     dev_get_drvdata(dev);
+ 	int ret;
+ 
++	atomisp_gfx_display_power(isp, true);
++
+ 	ret = atomisp_mrfld_power(isp, true);
+-	if (ret)
++	if (ret) {
++		atomisp_gfx_display_power(isp, false);
+ 		return ret;
++	}
+ 
+-	pci_restore_state(to_pci_dev(dev));
++	if (isp->pdev)
++		pci_restore_state(isp->pdev);
+ 	cpu_latency_qos_update_request(&isp->pm_qos, isp->max_isr_latency);
+ 
+ 	if (isp->pm_only)
+@@ -669,7 +707,6 @@ static int atomisp_resume(struct device *dev)
+ 
+ int atomisp_csi_lane_config(struct atomisp_device *isp)
+ {
+-	struct pci_dev *pdev = to_pci_dev(isp->dev);
+ 	static const struct {
+ 		u8 code;
+ 		u8 lanes[N_MIPI_PORT_ID];
+@@ -741,7 +778,7 @@ int atomisp_csi_lane_config(struct atomisp_device *isp)
+ 		return -EINVAL;
+ 	}
+ 
+-	pci_read_config_dword(pdev, MRFLD_PCI_CSI_CONTROL, &csi_control);
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_CONTROL, &csi_control);
+ 	csi_control &= ~port_config_mask;
+ 	csi_control |= (portconfigs[i].code << MRFLD_PORT_CONFIGCODE_SHIFT)
+ 		       | (portconfigs[i].lanes[0] ? 0 : (1 << MRFLD_PORT1_ENABLE_SHIFT))
+@@ -751,7 +788,7 @@ int atomisp_csi_lane_config(struct atomisp_device *isp)
+ 		       | (((1 << portconfigs[i].lanes[1]) - 1) << MRFLD_PORT2_LANES_SHIFT)
+ 		       | (((1 << portconfigs[i].lanes[2]) - 1) << port3_lanes_shift);
+ 
+-	pci_write_config_dword(pdev, MRFLD_PCI_CSI_CONTROL, csi_control);
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_CONTROL, csi_control);
+ 
+ 	dev_dbg(isp->dev,
+ 		"%s: the portconfig is %d-%d-%d, CSI_CONTROL is 0x%08X\n",
+@@ -805,6 +842,9 @@ static void atomisp_unregister_entities(struct atomisp_device *isp)
+ 	unsigned int i;
+ 	struct v4l2_subdev *sd, *next;
+ 
++	for (i = 0; i < ARRAY_SIZE(isp->camera_vdevs); i++)
++		video_unregister_device(&isp->camera_vdevs[i]);
++
+ 	atomisp_subdev_unregister_entities(&isp->asd);
+ 	for (i = 0; i < ATOMISP_CAMERA_NR_PORTS; i++)
+ 		atomisp_mipi_csi2_unregister_entities(&isp->csi2_port[i]);
+@@ -996,6 +1036,47 @@ static void atomisp_init_sensor(struct atomisp_input_subdev *input)
+ 		v4l2_subdev_unlock_state(act_sd_state);
+ }
+ 
++static const char *atomisp_camera_name(struct v4l2_subdev *sensor)
++{
++	struct v4l2_fwnode_device_properties props;
++
++	if (!v4l2_fwnode_device_parse(sensor->dev, &props)) {
++		if (props.orientation == V4L2_FWNODE_ORIENTATION_FRONT)
++			return "Front Camera";
++		if (props.orientation == V4L2_FWNODE_ORIENTATION_BACK)
++			return "Back Camera";
++	}
++
++	return sensor->name;
++}
++
++static int atomisp_register_camera_vdevs(struct atomisp_device *isp)
++{
++	struct video_device *first = &isp->asd.video_out.vdev;
++	unsigned int i;
++	int ret;
++
++	for (i = 1; i < isp->input_cnt; i++) {
++		struct video_device *vdev = &isp->camera_vdevs[i - 1];
++
++		strscpy(vdev->name, isp->inputs[i].name, sizeof(vdev->name));
++		vdev->fops = first->fops;
++		vdev->ioctl_ops = first->ioctl_ops;
++		vdev->lock = first->lock;
++		vdev->queue = first->queue;
++		vdev->release = first->release;
++		vdev->v4l2_dev = first->v4l2_dev;
++		vdev->device_caps = first->device_caps;
++		video_set_drvdata(vdev, isp);
++
++		ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ int atomisp_register_device_nodes(struct atomisp_device *isp)
+ {
+ 	struct media_pad *sensor_isp_sink, *sensor_src;
+@@ -1039,6 +1120,7 @@ int atomisp_register_device_nodes(struct atomisp_device *isp)
+ 			source_pad = 0;
+ 		}
+ 
++		input->name = atomisp_camera_name(input->sensor);
+ 		atomisp_init_sensor(input);
+ 
+ 		err = media_create_pad_link(&isp->sensor_subdevs[i]->entity, source_pad,
+@@ -1060,12 +1142,19 @@ int atomisp_register_device_nodes(struct atomisp_device *isp)
+ 	atomisp_setup_input_links(isp);
+ 	mutex_unlock(&isp->media_dev.graph_mutex);
+ 
++	if (isp->input_cnt)
++		strscpy(isp->asd.video_out.vdev.name, isp->inputs[0].name,
++			sizeof(isp->asd.video_out.vdev.name));
+ 	isp->asd.video_out.vdev.v4l2_dev = &isp->v4l2_dev;
+ 	isp->asd.video_out.vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+ 	err = video_register_device(&isp->asd.video_out.vdev, VFL_TYPE_VIDEO, -1);
+ 	if (err)
+ 		return err;
+ 
++	err = atomisp_register_camera_vdevs(isp);
++	if (err)
++		return err;
++
+ 	err = media_create_pad_link(&isp->asd.subdev.entity, ATOMISP_SUBDEV_PAD_SOURCE,
+ 				    &isp->asd.video_out.vdev.entity, 0,
+ 				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+@@ -1184,6 +1273,107 @@ static void atomisp_pm_uninit(struct atomisp_device *isp)
+ 	cpu_latency_qos_remove_request(&isp->pm_qos);
+ }
+ 
++static void atomisp_trim_csi(struct atomisp_device *isp)
++{
++	u32 val;
++
++	/*
++	 * Workaround for imbalance data eye issue which is observed
++	 * on TNG B0.
++	 */
++	atomisp_config_read_dword(isp, MRFLD_PCI_CSI_AFE_TRIM_CONTROL, &val);
++	val &= ~((MRFLD_PCI_CSI_HSRXCLKTRIM_MASK << MRFLD_PCI_CSI1_HSRXCLKTRIM_SHIFT) |
++		 (MRFLD_PCI_CSI_HSRXCLKTRIM_MASK << MRFLD_PCI_CSI2_HSRXCLKTRIM_SHIFT) |
++		 (MRFLD_PCI_CSI_HSRXCLKTRIM_MASK << MRFLD_PCI_CSI3_HSRXCLKTRIM_SHIFT));
++	val |= (MRFLD_PCI_CSI1_HSRXCLKTRIM << MRFLD_PCI_CSI1_HSRXCLKTRIM_SHIFT) |
++	       (MRFLD_PCI_CSI2_HSRXCLKTRIM << MRFLD_PCI_CSI2_HSRXCLKTRIM_SHIFT) |
++	       (MRFLD_PCI_CSI3_HSRXCLKTRIM << MRFLD_PCI_CSI3_HSRXCLKTRIM_SHIFT);
++	atomisp_config_write_dword(isp, MRFLD_PCI_CSI_AFE_TRIM_CONTROL, val);
++}
++
++/* Start the ISP once its registers are mapped and its interrupt is known. */
++static int atomisp_init(struct atomisp_device *isp, bool trim_csi)
++{
++	int err;
++
++	atomisp_msi_irq_init(isp);
++
++	/*
++	 * for MRFLD, Software/firmware needs to write a 1 to bit 0 of
++	 * the register at CSI_RECEIVER_SELECTION_REG to enable SH CSI
++	 * backend write 0 will enable Arasan CSI backend, which has
++	 * bugs(like sighting:4567697 and 4567699) and will be removed
++	 * in B0
++	 */
++	atomisp_css2_hw_store_32(MRFLD_CSI_RECEIVER_SELECTION_REG, 1);
++
++	if (trim_csi)
++		atomisp_trim_csi(isp);
++
++	err = atomisp_initialize_modules(isp);
++	if (err < 0) {
++		dev_err(isp->dev, "atomisp_initialize_modules (%d)\n", err);
++		goto error_irq_uninit;
++	}
++
++	err = atomisp_register_entities(isp);
++	if (err < 0) {
++		dev_err(isp->dev, "atomisp_register_entities failed (%d)\n", err);
++		goto error_uninitialize_modules;
++	}
++
++	INIT_WORK(&isp->assert_recovery_work, atomisp_assert_recovery_work);
++
++	/* save the iunit context only once after all the values are init'ed. */
++	atomisp_save_iunit_reg(isp);
++
++	/* Init ISP memory management */
++	hmm_init();
++
++	err = devm_request_threaded_irq(isp->dev, isp->irq,
++					atomisp_isr, atomisp_isr_thread,
++					IRQF_SHARED, "isp_irq", isp);
++	if (err) {
++		dev_err(isp->dev, "Failed to request irq (%d)\n", err);
++		goto error_unregister_entities;
++	}
++
++	/* Load firmware into ISP memory */
++	err = atomisp_css_load_firmware(isp);
++	if (err) {
++		dev_err(isp->dev, "Failed to init css.\n");
++		goto error_free_irq;
++	}
++	/* Clear FW image from memory */
++	release_firmware(isp->firmware);
++	isp->firmware = NULL;
++	isp->css_env.isp_css_fw.data = NULL;
++
++	atomisp_pm_init(isp);
++
++	err = v4l2_async_nf_register(&isp->notifier);
++	if (err) {
++		dev_err(isp->dev, "failed to register async notifier : %d\n", err);
++		goto error_unload_firmware;
++	}
++
++	return 0;
++
++error_unload_firmware:
++	atomisp_pm_uninit(isp);
++	ia_css_unload_firmware();
++error_free_irq:
++	devm_free_irq(isp->dev, isp->irq, isp);
++error_unregister_entities:
++	hmm_cleanup();
++	atomisp_unregister_entities(isp);
++error_uninitialize_modules:
++	atomisp_uninitialize_modules(isp);
++error_irq_uninit:
++	atomisp_msi_irq_uninit(isp);
++	return err;
++}
++
+ #define ATOM_ISP_PCI_BAR	0
+ 
+ static int atomisp_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1204,6 +1394,7 @@ static int atomisp_pci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 		return -ENOMEM;
+ 
+ 	isp->dev = &pdev->dev;
++	isp->pdev = pdev;
+ 	isp->saved_regs.ispmmadr = start;
+ 	isp->asd.isp = isp;
+ 
+@@ -1360,126 +1551,188 @@ static int atomisp_pci_probe(struct pci_dev *pdev, const struct pci_device_id *i
+ 		goto error_release_firmware;
+ 	}
+ 
+-	atomisp_msi_irq_init(isp);
++	isp->irq = pdev->irq;
+ 
+-	/*
+-	 * for MRFLD, Software/firmware needs to write a 1 to bit 0 of
+-	 * the register at CSI_RECEIVER_SELECTION_REG to enable SH CSI
+-	 * backend write 0 will enable Arasan CSI backend, which has
+-	 * bugs(like sighting:4567697 and 4567699) and will be removed
+-	 * in B0
+-	 */
+-	atomisp_css2_hw_store_32(MRFLD_CSI_RECEIVER_SELECTION_REG, 1);
++	err = atomisp_init(isp, id->device == ATOMISP_PCI_DEVICE_SOC_MRFLD ||
++				id->device == ATOMISP_PCI_DEVICE_SOC_MRFLD_1179 ||
++				id->device == ATOMISP_PCI_DEVICE_SOC_MRFLD_117A);
++	if (err)
++		goto error_free_vectors;
+ 
+-	switch (id->device) {
+-	case ATOMISP_PCI_DEVICE_SOC_MRFLD:
+-	case ATOMISP_PCI_DEVICE_SOC_MRFLD_1179:
+-	case ATOMISP_PCI_DEVICE_SOC_MRFLD_117A:
+-		/*
+-		 * Workaround for imbalance data eye issue which is observed
+-		 * on TNG B0.
+-		 */
+-		pci_read_config_dword(pdev, MRFLD_PCI_CSI_AFE_TRIM_CONTROL, &val);
+-		val &= ~((MRFLD_PCI_CSI_HSRXCLKTRIM_MASK << MRFLD_PCI_CSI1_HSRXCLKTRIM_SHIFT) |
+-			 (MRFLD_PCI_CSI_HSRXCLKTRIM_MASK << MRFLD_PCI_CSI2_HSRXCLKTRIM_SHIFT) |
+-			 (MRFLD_PCI_CSI_HSRXCLKTRIM_MASK << MRFLD_PCI_CSI3_HSRXCLKTRIM_SHIFT));
+-		val |= (MRFLD_PCI_CSI1_HSRXCLKTRIM << MRFLD_PCI_CSI1_HSRXCLKTRIM_SHIFT) |
+-		       (MRFLD_PCI_CSI2_HSRXCLKTRIM << MRFLD_PCI_CSI2_HSRXCLKTRIM_SHIFT) |
+-		       (MRFLD_PCI_CSI3_HSRXCLKTRIM << MRFLD_PCI_CSI3_HSRXCLKTRIM_SHIFT);
+-		pci_write_config_dword(pdev, MRFLD_PCI_CSI_AFE_TRIM_CONTROL, val);
+-		break;
++	return 0;
++
++error_free_vectors:
++	pci_free_irq_vectors(pdev);
++error_release_firmware:
++	release_firmware(isp->firmware);
++	return err;
++}
++
++static void atomisp_cleanup(struct atomisp_device *isp)
++{
++	/* Undo ia_css_init() from atomisp_power_on() */
++	atomisp_css_uninit(isp);
++	ia_css_unload_firmware();
++	devm_free_irq(isp->dev, isp->irq, isp);
++	hmm_cleanup();
++
++	atomisp_unregister_entities(isp);
++	atomisp_uninitialize_modules(isp);
++	atomisp_msi_irq_uninit(isp);
++}
++
++static void atomisp_pci_remove(struct pci_dev *pdev)
++{
++	struct atomisp_device *isp = pci_get_drvdata(pdev);
++
++	atomisp_pm_uninit(isp);
++
++	if (isp->pm_only)
++		return;
++
++	atomisp_cleanup(isp);
++	pci_free_irq_vectors(pdev);
++}
++
++/*
++ * Firmware can make the ISP a function of the graphics device. i915 then
++ * creates a platform device with the memory window and the interrupt.
++ */
++static unsigned int atomisp_byt_hpll_freq(struct atomisp_device *isp)
++{
++	u32 val = 0;
++
++	iosf_mbi_read(BT_MBI_UNIT_CCK, MBI_REG_READ, CCK_FUSE_REG_0, &val);
++
++	switch (val & CCK_FUSE_HPLL_FREQ_MASK) {
++	case 0x00:
++		return HPLL_FREQ_800MHZ;
++	case 0x01:
++		return HPLL_FREQ_1600MHZ;
+ 	default:
+-		break;
++		return HPLL_FREQ_2000MHZ;
+ 	}
++}
+ 
+-	err = atomisp_initialize_modules(isp);
+-	if (err < 0) {
+-		dev_err(&pdev->dev, "atomisp_initialize_modules (%d)\n", err);
+-		goto error_irq_uninit;
+-	}
++static int atomisp_gfx_probe(struct platform_device *platdev)
++{
++	struct device *dev = &platdev->dev;
++	struct atomisp_device *isp;
++	struct resource *res;
++	u32 val = 0;
++	int err;
+ 
+-	err = atomisp_register_entities(isp);
+-	if (err < 0) {
+-		dev_err(&pdev->dev, "atomisp_register_entities failed (%d)\n", err);
+-		goto error_uninitialize_modules;
+-	}
++	if (!IS_BYT || !dev_get_platdata(dev))
++		return -ENODEV;
+ 
+-	INIT_WORK(&isp->assert_recovery_work, atomisp_assert_recovery_work);
++	res = platform_get_resource(platdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
+ 
+-	/* save the iunit context only once after all the values are init'ed. */
+-	atomisp_save_iunit_reg(isp);
++	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
++	if (!isp)
++		return -ENOMEM;
+ 
+-	/* Init ISP memory management */
+-	hmm_init();
++	atomisp_dev = dev;
++	isp->dev = dev;
++	isp->saved_regs.ispmmadr = res->start;
++	isp->asd.isp = isp;
++	isp->media_dev.hw_revision =
++		(ATOMISP_HW_REVISION_ISP2400 << ATOMISP_HW_REVISION_SHIFT) |
++		ATOMISP_HW_STEPPING_B0;
++	isp->dfs = &dfs_config_byt;
++	isp->hpll_freq = atomisp_byt_hpll_freq(isp);
++	isp->max_isr_latency = ATOMISP_MAX_ISR_LATENCY;
+ 
+-	err = devm_request_threaded_irq(&pdev->dev, pdev->irq,
+-					atomisp_isr, atomisp_isr_thread,
+-					IRQF_SHARED, "isp_irq", isp);
+-	if (err) {
+-		dev_err(&pdev->dev, "Failed to request irq (%d)\n", err);
+-		goto error_unregister_entities;
+-	}
++	mutex_init(&isp->mutex);
++	spin_lock_init(&isp->lock);
++	platform_set_drvdata(platdev, isp);
+ 
+-	/* Load firmware into ISP memory */
+-	err = atomisp_css_load_firmware(isp);
+-	if (err) {
+-		dev_err(&pdev->dev, "Failed to init css.\n");
+-		goto error_free_irq;
++	isp->irq = platform_get_irq(platdev, 0);
++	if (isp->irq < 0)
++		return isp->irq;
++
++	isp->firmware = atomisp_load_firmware(isp);
++	if (!isp->firmware)
++		return -ENOENT;
++
++	err = sh_css_check_firmware_version(dev, isp->firmware->data);
++	if (err)
++		goto error_release_firmware;
++
++	atomisp_gfx_display_power(isp, true);
++
++	err = atomisp_mrfld_power(isp, true);
++	if (err)
++		goto error_display_power;
++
++	/* This is the first access, it tells whether the sideband path works. */
++	err = atomisp_config_read_dword(isp, PCI_VENDOR_ID, &val);
++	if (err || (val & 0xffff) != PCI_VENDOR_ID_INTEL) {
++		dev_err(dev, "no ISP behind the graphics device: id 0x%08x (%d)\n", val, err);
++		err = -ENODEV;
++		goto error_display_power;
+ 	}
+-	/* Clear FW image from memory */
+-	release_firmware(isp->firmware);
+-	isp->firmware = NULL;
+-	isp->css_env.isp_css_fw.data = NULL;
+ 
+-	atomisp_pm_init(isp);
++	dev_info(dev, "ISP %04x is part of the graphics device, HPLL %u MHz\n",
++		 val >> 16, isp->hpll_freq);
+ 
+-	err = v4l2_async_nf_register(&isp->notifier);
+-	if (err) {
+-		dev_err(isp->dev, "failed to register async notifier : %d\n", err);
+-		goto error_unload_firmware;
++	atomisp_config_write_dword(isp, PCI_BASE_ADDRESS_0, res->start);
++	atomisp_config_write_word(isp, PCI_COMMAND, PCI_COMMAND_MEMORY |
++				  PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE);
++
++	isp->base = devm_platform_ioremap_resource(platdev, 0);
++	if (IS_ERR(isp->base)) {
++		err = PTR_ERR(isp->base);
++		goto error_display_power;
+ 	}
+ 
++	pm_runtime_get_noresume(dev);
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
++	err = atomisp_init(isp, false);
++	if (err)
++		goto error_pm;
++
+ 	return 0;
+ 
+-error_unload_firmware:
+-	atomisp_pm_uninit(isp);
+-	ia_css_unload_firmware();
+-error_free_irq:
+-	devm_free_irq(&pdev->dev, pdev->irq, isp);
+-error_unregister_entities:
+-	hmm_cleanup();
+-	atomisp_unregister_entities(isp);
+-error_uninitialize_modules:
+-	atomisp_uninitialize_modules(isp);
+-error_irq_uninit:
+-	atomisp_msi_irq_uninit(isp);
+-	pci_free_irq_vectors(pdev);
++error_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++	pm_runtime_put_noidle(dev);
++error_display_power:
++	atomisp_gfx_display_power(isp, false);
+ error_release_firmware:
+ 	release_firmware(isp->firmware);
+ 	return err;
+ }
+ 
+-static void atomisp_pci_remove(struct pci_dev *pdev)
++static void atomisp_gfx_remove(struct platform_device *platdev)
+ {
+-	struct atomisp_device *isp = pci_get_drvdata(pdev);
++	struct atomisp_device *isp = platform_get_drvdata(platdev);
+ 
+-	atomisp_pm_uninit(isp);
++	v4l2_async_nf_unregister(&isp->notifier);
++	v4l2_async_nf_cleanup(&isp->notifier);
+ 
+-	if (isp->pm_only)
+-		return;
+-
+-	/* Undo ia_css_init() from atomisp_power_on() */
+-	atomisp_css_uninit(isp);
+-	ia_css_unload_firmware();
+-	devm_free_irq(&pdev->dev, pdev->irq, isp);
+-	hmm_cleanup();
++	atomisp_pm_uninit(isp);
++	atomisp_cleanup(isp);
+ 
+-	atomisp_unregister_entities(isp);
+-	atomisp_uninitialize_modules(isp);
+-	atomisp_msi_irq_uninit(isp);
+-	pci_free_irq_vectors(pdev);
++	pm_runtime_disable(isp->dev);
++	pm_runtime_allow(isp->dev);
++	pm_runtime_set_suspended(isp->dev);
++	pm_runtime_put_noidle(isp->dev);
++	atomisp_gfx_display_power(isp, false);
+ }
+ 
++static struct platform_driver atomisp_gfx_driver = {
++	.driver = {
++		.name = INTEL_ISP_DEV_NAME,
++	},
++	.probe = atomisp_gfx_probe,
++	.remove = atomisp_gfx_remove,
++};
++
+ static const struct pci_device_id atomisp_pci_tbl[] = {
+ 	/* Merrifield */
+ 	{PCI_DEVICE(PCI_VENDOR_ID_INTEL, ATOMISP_PCI_DEVICE_SOC_MRFLD)},
+@@ -1502,7 +1755,30 @@ static struct pci_driver atomisp_pci_driver = {
+ 	.remove = atomisp_pci_remove,
+ };
+ 
+-module_pci_driver(atomisp_pci_driver);
++static int __init atomisp_module_init(void)
++{
++	int ret;
++
++	ret = pci_register_driver(&atomisp_pci_driver);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&atomisp_gfx_driver);
++	if (ret)
++		pci_unregister_driver(&atomisp_pci_driver);
++
++	return ret;
++}
++module_init(atomisp_module_init);
++
++static void __exit atomisp_module_exit(void)
++{
++	platform_driver_unregister(&atomisp_gfx_driver);
++	pci_unregister_driver(&atomisp_pci_driver);
++}
++module_exit(atomisp_module_exit);
++
++MODULE_ALIAS("platform:" INTEL_ISP_DEV_NAME);
+ 
+ MODULE_AUTHOR("Wen Wang <wen.w.wang@intel.com>");
+ MODULE_AUTHOR("Xiaolin Zhang <xiaolin.zhang@intel.com>");
+diff --git a/drivers/staging/media/atomisp/pci/base/refcount/src/refcount.c b/drivers/staging/media/atomisp/pci/base/refcount/src/refcount.c
+index 58e4e31..041086c 100644
+--- a/drivers/staging/media/atomisp/pci/base/refcount/src/refcount.c
++++ b/drivers/staging/media/atomisp/pci/base/refcount/src/refcount.c
+@@ -242,8 +242,6 @@ void ia_css_refcount_clear(s32 id, clear_func clear_func_ptr)
+ 				IA_CSS_WARNING("Ref count for entry %x is not zero!", entry->id);
+ 			}
+ 
+-			assert(entry->count == 0);
+-
+ 			entry->data = mmgr_NULL;
+ 			entry->count = 0;
+ 			entry->id = 0;
+diff --git a/include/drm/intel/intel_isp.h b/include/drm/intel/intel_isp.h
+new file mode 100644
+index 0000000..6b7471c
+--- /dev/null
++++ b/include/drm/intel/intel_isp.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Interface between i915 and atomisp for systems where firmware makes the
++ * image signal processor a function of the graphics device.
++ */
++#ifndef _INTEL_ISP_H_
++#define _INTEL_ISP_H_
++
++#include <linux/types.h>
++
++#define INTEL_ISP_DEV_NAME	"intel-gfx-isp"
++
++struct intel_display;
++
++struct intel_isp_pdata {
++	struct intel_display *display;
++	/* Keeps the interrupt path powered. May sleep, calls are counted. */
++	void (*set_display_power)(struct intel_display *display, bool on);
++};
++
++#endif

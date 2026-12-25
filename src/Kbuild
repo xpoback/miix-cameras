@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(src)/include -include $(src)/include/miixcam-compat.h -DCONFIG_IPU_BRIDGE_MODULE=1 -DCONFIG_V4L2_CCI_I2C=1
+obj-m += intel-gfx-isp.o v4l2-cci.o ipu-bridge.o hm2056.o ov5648.o
+obj-m += atomisp/

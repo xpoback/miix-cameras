@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Front Camera
+Comment=Show the front camera in a window, close with q
+Exec=miix-camera show front
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;

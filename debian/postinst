@@ -1,0 +1,18 @@
+#!/bin/sh
+# Builds the drivers for every installed 6.1 kernel that has its headers.
+set -e
+[ "$1" = configure ] || exit 0
+V=1.1; N=0
+dkms status -m miixcam -v $V | grep -q . || dkms add -m miixcam -v $V
+for d in /lib/modules/6.1.*/build; do
+	[ -d "$d/" ] || continue
+	k=${d%/build}; k=${k##*/}
+	echo "Building the camera drivers for $k, about 5 minutes on the tablet"
+	dkms install -m miixcam -v $V -k "$k" --force
+	N=$((N+1))
+done
+if [ $N = 0 ]; then
+	echo "miix300-cameras: no 6.1 kernel with headers found, no drivers built. See /usr/share/doc/miix300-cameras/README.md" >&2
+else
+	echo "miix300-cameras: restart the tablet, then run: miix-camera check"
+fi
