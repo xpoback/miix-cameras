@@ -1,6 +1,16 @@
-# Cameras of the Lenovo Miix 300-10IBY on Linux
+# Lenovo Miix 300-10IBY camera drivers for Linux
 
-Drivers for both built-in cameras, for Debian 12 with its own 6.1 kernel.
+Both built-in cameras of the Lenovo Miix 300-10IBY tablet (type 80NR, Intel Atom Z3735F, Bay Trail) working on Linux: drivers for Debian 12 with its own 6.1 kernel, no kernel rebuild needed.
+
+**Is this your problem?**
+
+- No program finds a webcam and there is no `/dev/video0`.
+- `lspci -nn` does not list the camera processor `8086:0f38`, so the `atomisp` driver has nothing to bind to.
+- The ACPI tables name the sensors `INT5648` (OmniVision OV5648) and `HIMX2056` (Himax HM2056).
+
+The tablet's firmware hides the camera processor inside the graphics device. These drivers reach it there, [here is how](docs/how-it-works.md).
+
+**Another Bay Trail tablet?** Tablets with the Atom Z3735F or Z3735G can have the same hidden camera processor. The way to reach it (`src/intel-gfx-isp.c`) may help there. Sensors, pins and power supplies differ between models. Only the Miix 300-10IBY is tested.
 
 | Camera | Sensor | Device | Sizes, pictures per second |
 |---|---|---|---|
@@ -88,4 +98,4 @@ GPL-2.0, see `LICENSE`. Each source file names its own variant.
 - `hm2056`: new. Its register settings come from the `hm2056` driver in Intel's Android kernels (GPL).
 - `intel-gfx-isp`: new.
 - The color matrices, the white balance line and some analog register values of the OV5648 come from the calibration and setting files of Lenovo's Windows camera driver.
-- The firmware file is a binary by Intel. Its terms are in the file `WHENCE` of [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/).
+- The firmware file is an unmodified binary by Intel from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/), under the terms in `firmware/LICENSE.ivsc`. The GPL does not cover it.

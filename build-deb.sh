@@ -11,7 +11,7 @@ cp -R src/. "$T/usr/src/miixcam-$V/"
 # The kernel looks in "updates" first, so the file cannot collide with one from a Debian firmware package.
 cp firmware/intel/ipu/shisp_2400b0_v21.bin "$T/lib/firmware/updates/intel/ipu/"
 cp bin/miix-camera "$T/usr/bin/"; cp desktop/*.desktop "$T/usr/share/applications/"
-cp README.md docs/*.md "$D/"; cp LICENSE "$D/copyright"
+cp README.md docs/*.md "$D/"; cp LICENSE "$D/copyright"; cp firmware/LICENSE.ivsc "$D/"
 cp debian/control debian/postinst debian/prerm "$T/DEBIAN/"
 find "$T" -type d -exec chmod 755 {} +; find "$T" -type f -exec chmod 644 {} +
 chmod 755 "$T/usr/bin/miix-camera" "$T/DEBIAN/postinst" "$T/DEBIAN/prerm"
