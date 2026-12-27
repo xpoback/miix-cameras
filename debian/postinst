@@ -2,7 +2,7 @@
 # Builds the drivers for every installed 6.1 kernel that has its headers.
 set -e
 [ "$1" = configure ] || exit 0
-V=1.1; N=0
+V=1.2; N=0
 dkms status -m miixcam -v $V | grep -q . || dkms add -m miixcam -v $V
 for d in /lib/modules/6.1.*/build; do
 	[ -d "$d/" ] || continue

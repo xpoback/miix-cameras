@@ -12,7 +12,7 @@ The tablet's firmware hides the camera processor inside the graphics device. The
 
 ## Supported hardware
 
-The drivers are tested on the Miix 300-10IBY only. Other tablets with the Atom Z3735F or Z3735G can have the same hidden camera processor, and the access method (`src/intel-gfx-isp.c`) may apply there as well. Sensors, pins and power supplies differ between models.
+The drivers are tested on the Miix 300-10IBY. They are also reported to run on the Saphir WinPad 10.1 FHD ([issue 1](https://github.com/xpoback/miix-cameras/issues/1)). Other tablets with the Atom Z3735F or Z3735G can have the same hidden camera processor, and the access method (`src/intel-gfx-isp.c`) may apply there as well. Sensors, pins and power supplies differ between models.
 
 | Camera | Sensor | Device | Sizes, pictures per second |
 |---|---|---|---|
@@ -30,7 +30,7 @@ Requirements: Debian 12 on the tablet and an internet connection. Copy this fold
 ```
 
 ```bash
-sudo apt install ./dist/miix300-cameras_1.1_all.deb
+sudo apt install ./dist/miix300-cameras_1.2_all.deb
 ```
 
 This also installs the compiler and the kernel headers from Debian (about 50 MB) and builds the drivers, which takes about 5 minutes. Then restart the tablet and check:
@@ -66,6 +66,7 @@ One camera can run at a time. A second program can open the cameras and read the
 The drivers in `src/` build for 6.1 kernels only. Options on a newer system:
 
 - **Keep a 6.1 kernel.** Install Debian 12's packages `linux-image-6.1.0-…-amd64` and `linux-headers-6.1.0-…-amd64` beside the newer kernel and choose it in the start menu.
+- **Linux 6.12 (Debian 13, LMDE 7).** `kernel-6.12/` builds the same drivers for these kernels. Tested on the Saphir WinPad 10.1 FHD only, see [kernel-6.12/README.md](kernel-6.12/README.md).
 - **Port the drivers.** `kernel-6.18/` has the same work as a patch for Linux 6.18.71. It is the better start for newer kernels, see [kernel-6.18/README.md](kernel-6.18/README.md).
 
 ## Troubleshooting
@@ -73,7 +74,7 @@ The drivers in `src/` build for 6.1 kernels only. Options on a newer system:
 | Symptom | Solution |
 |---|---|
 | General diagnosis | `miix-camera check`, then `sudo dmesg \| grep -iE "isp\|hm2056\|ov5648"` |
-| The build failed | Read `/var/lib/dkms/miixcam/1.1/build/make.log`, repeat with `sudo dpkg-reconfigure miix300-cameras` |
+| The build failed | Read `/var/lib/dkms/miixcam/1.2/build/make.log`, repeat with `sudo dpkg-reconfigure miix300-cameras` |
 | The tablet does not start with the drivers | Press `e` in the start menu, add `modprobe.blacklist=intel_gfx_isp` to the line that begins with `linux`, press F10 |
 | "Device or resource busy" | Find the program that holds the camera: `sudo fuser -v /dev/video0 /dev/video1` |
 

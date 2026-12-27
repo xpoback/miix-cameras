@@ -26,7 +26,7 @@ check() {
 	case $M in *"MIIX 300"*) ok "tablet: $M";; *) bad "tablet: ${M:-unknown}" "The drivers are made for the Lenovo MIIX 300-10IBY.";; esac
 	if modinfo atomisp intel-gfx-isp ov5648 hm2056 >/dev/null 2>&1; then ok "drivers are installed for kernel $K"
 	else
-		H="They build for Debian 12's kernel 6.1 only. Choose a 6.1 kernel in the start menu, or see kernel-6.18/ in the source folder."
+		H="They build for Debian 12's kernel 6.1 only. Choose a 6.1 kernel in the start menu, or see kernel-6.12/ and kernel-6.18/ in the source folder."
 		[ "${K#6.1.}" = "$K" ] || H="Run: sudo apt install linux-headers-$K && sudo dkms autoinstall"
 		bad "no drivers for kernel $K" "$H"
 	fi
