@@ -621,13 +621,20 @@ static void free_private_bo_pages(struct hmm_buffer_object *bo)
 static int alloc_private_pages(struct hmm_buffer_object *bo)
 {
 	const gfp_t gfp = __GFP_NOWARN | __GFP_RECLAIM | __GFP_FS;
+	unsigned long i;
 	int ret;
 
-	ret = alloc_pages_bulk(gfp, bo->pgnr, bo->pages);
-	if (ret != bo->pgnr) {
-		free_pages_bulk_array(ret, bo->pages);
-		dev_err(atomisp_dev, "alloc_pages_bulk() failed\n");
-		return -ENOMEM;
+	/*
+	 * alloc_pages_bulk() may return fewer pages than requested, it does so
+	 * when most of the memory is used as page cache. Get the rest one by one.
+	 */
+	for (i = alloc_pages_bulk(gfp, bo->pgnr, bo->pages); i < bo->pgnr; i++) {
+		bo->pages[i] = alloc_page(GFP_KERNEL | __GFP_NOWARN);
+		if (!bo->pages[i]) {
+			free_pages_bulk_array(i, bo->pages);
+			dev_err(atomisp_dev, "out of memory, got %lu of %u pages\n", i, bo->pgnr);
+			return -ENOMEM;
+		}
 	}
 
 	ret = set_pages_array_uc(bo->pages, bo->pgnr);
