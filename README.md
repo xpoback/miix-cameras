@@ -106,3 +106,7 @@ GPL-2.0, see `LICENSE`. Each source file names its own variant.
 - `intel-gfx-isp`: new.
 - The color matrices, the white balance line and some analog register values of the OV5648 come from the calibration and setting files of Lenovo's Windows camera driver.
 - The firmware file is an unmodified binary by Intel from [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/), under the terms in `firmware/LICENSE.ivsc`. The GPL does not cover it.
+
+## Support
+
+This is a spare-time project, tested on one Lenovo Miix 300-10IBY with Debian 12. Small fixes are welcome as pull requests. Support for other devices or kernels cannot be promised, and answers may take a while. Forks are welcome.
