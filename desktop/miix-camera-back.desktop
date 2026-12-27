@@ -3,6 +3,6 @@ Type=Application
 Name=Back Camera
 Comment=Show the back camera in a window, close with q
 Exec=miix-camera show back
-Icon=camera-web
+Icon=miix-camera-back
 Terminal=false
 Categories=AudioVideo;Video;

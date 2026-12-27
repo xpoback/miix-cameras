@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>Back Camera</title>
+<defs><linearGradient id="abg" x1=".7" y1="0" x2=".3" y2="1"><stop offset="0" stop-color="#ffc44d"/><stop offset="1" stop-color="#d8246b"/></linearGradient></defs>
+<circle cx="64" cy="64" r="56" fill="#a5a29d"/>
+<circle cx="64" cy="61" r="56" fill="#dedbd6"/>
+<circle cx="64" cy="61" r="51" fill="#1a1a1e"/>
+<circle cx="64" cy="61" r="43.5" fill="none" stroke="#6b6a72" stroke-width="1.6"/>
+<circle cx="64" cy="61" r="39" fill="url(#abg)"/>
+<circle cx="64" cy="55" r="24" fill="#fff" fill-opacity=".16"/>
+<circle cx="64" cy="55" r="15" fill="#c02a2a" fill-opacity=".75"/>
+<circle cx="50" cy="42" r="9" fill="#fff" fill-opacity=".85"/>
+<circle cx="80" cy="66" r="4.5" fill="#fff" fill-opacity=".45"/>
+<rect x="16" y="83" width="96" height="33" rx="16.5" fill="#a33a0c"/>
+<rect x="16" y="80" width="96" height="33" rx="16.5" fill="#e0561b"/>
+<g transform="translate(64 96.5) scale(0.829)" fill="none" stroke="#fff" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"><path transform="translate(-30.40 -8)" d="M0,0V16H5A4.200,4.200 0 0 0 5,7.600H0M0,0H4.500A3.800,3.800 0 0 1 4.500,7.600"/><path transform="translate(-14.80 -8)" d="M0,16L6,0L12,16M2.300,10.700H9.700"/><path transform="translate(3.60 -8)" d="M10.800,3.300C9.800,1.200 8.200,0 6.200,0C2.500,0 0,3.200 0,8S2.500,16 6.200,16C8.200,16 9.800,14.800 10.800,12.700"/><path transform="translate(20.80 -8)" d="M0,0V16M9.200,0L0,9.600M3.700,5.900L9.600,16"/></g>
+</svg>

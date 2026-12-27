@@ -1,5 +1,5 @@
 Package: miix300-cameras
-Version: 1.2
+Version: 1.3
 Architecture: all
 Section: kernel
 Priority: optional

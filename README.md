@@ -30,7 +30,7 @@ Requirements: Debian 12 on the tablet and an internet connection. Copy this fold
 ```
 
 ```bash
-sudo apt install ./dist/miix300-cameras_1.2_all.deb
+sudo apt install ./dist/miix300-cameras_1.3_all.deb
 ```
 
 This also installs the compiler and the kernel headers from Debian (about 50 MB) and builds the drivers, which takes about 5 minutes. Then restart the tablet and check:
@@ -74,7 +74,7 @@ The drivers in `src/` build for 6.1 kernels only. Options on a newer system:
 | Symptom | Solution |
 |---|---|
 | General diagnosis | `miix-camera check`, then `sudo dmesg \| grep -iE "isp\|hm2056\|ov5648"` |
-| The build failed | Read `/var/lib/dkms/miixcam/1.2/build/make.log`, repeat with `sudo dpkg-reconfigure miix300-cameras` |
+| The build failed | Read `/var/lib/dkms/miixcam/1.3/build/make.log`, repeat with `sudo dpkg-reconfigure miix300-cameras` |
 | The tablet does not start with the drivers | Press `e` in the start menu, add `modprobe.blacklist=intel_gfx_isp` to the line that begins with `linux`, press F10 |
 | "Device or resource busy" | Find the program that holds the camera: `sudo fuser -v /dev/video0 /dev/video1` |
 
@@ -92,7 +92,7 @@ Removal: `sudo apt remove miix300-cameras`, then restart.
 |---|---|
 | `src/` | Driver sources, built by dkms under the name `miixcam` |
 | `firmware/` | Firmware of the camera processor, from the linux-firmware collection |
-| `bin/`, `desktop/` | The command `miix-camera` and the menu entries |
+| `bin/`, `desktop/` | The command `miix-camera`, the menu entries and their icons |
 | `debian/`, `build-deb.sh`, `dist/` | Package scripts and the finished package |
 | `docs/` | [How the drivers work](docs/how-it-works.md), [hardware facts](docs/hardware.md) |
 | `tests/` | Test scripts, each with a usage line |

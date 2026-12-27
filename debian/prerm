@@ -1,3 +1,3 @@
 #!/bin/sh
 set -e
-case $1 in remove|upgrade|deconfigure) dkms remove -m miixcam -v 1.2 --all || true;; esac
+case $1 in remove|upgrade|deconfigure) dkms remove -m miixcam -v 1.3 --all || true;; esac

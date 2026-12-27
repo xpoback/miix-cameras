@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>Front Camera</title>
+<defs><linearGradient id="afg" x1=".7" y1="0" x2=".3" y2="1"><stop offset="0" stop-color="#62d5fa"/><stop offset="1" stop-color="#5a3fd6"/></linearGradient></defs>
+<circle cx="64" cy="64" r="56" fill="#a5a29d"/>
+<circle cx="64" cy="61" r="56" fill="#dedbd6"/>
+<circle cx="64" cy="61" r="51" fill="#1a1a1e"/>
+<circle cx="64" cy="61" r="43.5" fill="none" stroke="#6b6a72" stroke-width="1.6"/>
+<circle cx="64" cy="61" r="39" fill="url(#afg)"/>
+<circle cx="64" cy="55" r="24" fill="#fff" fill-opacity=".16"/>
+<circle cx="64" cy="55" r="15" fill="#1c4fd0" fill-opacity=".75"/>
+<circle cx="50" cy="42" r="9" fill="#fff" fill-opacity=".85"/>
+<circle cx="80" cy="66" r="4.5" fill="#fff" fill-opacity=".45"/>
+<rect x="16" y="83" width="96" height="33" rx="16.5" fill="#1a4f96"/>
+<rect x="16" y="80" width="96" height="33" rx="16.5" fill="#1c71d8"/>
+<g transform="translate(64 96.5) scale(0.829)" fill="none" stroke="#fff" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"><path transform="translate(-38.20 -8)" d="M0,16V0H8.6M0,8H7.200"/><path transform="translate(-23.20 -8)" d="M0,16V0H4.900A4.300,4.300 0 0 1 4.900,8.600H0M5,8.600L9.400,16"/><path transform="translate(-7.40 -8)" d="M6.200,0C9.900,0 12.400,3.200 12.400,8S9.900,16 6.200,16S0,12.800 0,8S2.500,0 6.200,0Z"/><path transform="translate(11.40 -8)" d="M0,16V0L10,16V0"/><path transform="translate(27.80 -8)" d="M0,0H10.400M5.200,0V16"/></g>
+</svg>
