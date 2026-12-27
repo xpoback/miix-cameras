@@ -301,6 +301,8 @@ struct atomisp_sub_device {
 	struct ia_css_wb_config tuning_wb;
 	int tuning_ratio;
 	unsigned int tuning_frames;
+	/* Gamma table chosen by the driver */
+	struct ia_css_rgb_gamma_table tuning_gamma;
 };
 
 extern const struct atomisp_in_fmt_conv atomisp_in_fmt_conv[];

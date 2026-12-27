@@ -22,6 +22,7 @@
 #include "atomisp_ioctl.h"
 #include "atomisp-regs.h"
 #include "ia_css_frame.h"
+#include "isp/kernels/gc/gc_2/ia_css_gc2_table.host.h"
 #include "atomisp_compat.h"
 
 #include "sh_css_hrt.h"
@@ -1102,6 +1103,44 @@ static void atomisp_tuning_set_matrix(struct atomisp_sub_device *asd,
 	asd->params.css_update_params_needed = true;
 }
 
+/*
+ * The default gamma tables produce YUV with the full range from 0 to 255, but
+ * the driver reports the limited range from 16 to 235, and programs show
+ * everything below 16 as black. The conversion to YUV is linear, so limit the
+ * range here. Tables set with ATOMISP_IOC_S_PARAMETERS stay in place.
+ */
+static void atomisp_tuning_set_gamma(struct atomisp_sub_device *asd)
+{
+	struct atomisp_css_params *css_param = &asd->params.css_param;
+	struct atomisp_parameters *flag = &css_param->update_flag;
+	struct ia_css_rgb_gamma_table *table = &asd->tuning_gamma;
+	enum ia_css_frame_format format = asd->video_out.sh_fmt;
+	unsigned int i;
+
+	if ((flag->r_gamma_table && memcmp(&css_param->r_gamma_table.data, &table->data, sizeof(table->data))) ||
+	    (flag->g_gamma_table && memcmp(&css_param->g_gamma_table.data, &table->data, sizeof(table->data))) ||
+	    (flag->b_gamma_table && memcmp(&css_param->b_gamma_table.data, &table->data, sizeof(table->data))))
+		return;
+
+	*table = default_g_gamma_table;
+	if (format != IA_CSS_FRAME_FORMAT_RGB565 &&
+	    format != IA_CSS_FRAME_FORMAT_PLANAR_RGB888 &&
+	    format != IA_CSS_FRAME_FORMAT_RGBA888) {
+		/* 12 bits per value: 16 * 16 is black, (235 - 16) * 16 the distance to white */
+		for (i = 0; i < IA_CSS_VAMEM_2_RGB_GAMMA_TABLE_SIZE; i++)
+			table->data.vamem_2[i] = 16 * 16 +
+				table->data.vamem_2[i] * (235 - 16) * 16 / 4095;
+	}
+
+	css_param->r_gamma_table = *table;
+	css_param->g_gamma_table = *table;
+	css_param->b_gamma_table = *table;
+	flag->r_gamma_table = (struct atomisp_rgb_gamma_table *)&css_param->r_gamma_table;
+	flag->g_gamma_table = (struct atomisp_rgb_gamma_table *)&css_param->g_gamma_table;
+	flag->b_gamma_table = (struct atomisp_rgb_gamma_table *)&css_param->b_gamma_table;
+	asd->params.css_update_params_needed = true;
+}
+
 /* Called for every finished frame, with isp->mutex held. */
 void atomisp_update_sensor_tuning(struct atomisp_sub_device *asd)
 {
@@ -1122,6 +1161,8 @@ static void atomisp_apply_sensor_tuning(struct atomisp_sub_device *asd)
 	struct atomisp_css_params *css_param = &asd->params.css_param;
 	struct atomisp_parameters *flag = &css_param->update_flag;
 	const struct atomisp_sensor_tuning *t = atomisp_find_sensor_tuning(asd);
+
+	atomisp_tuning_set_gamma(asd);
 
 	if (!t)
 		return;
