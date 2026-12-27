@@ -2293,7 +2293,7 @@ index 1d0fbe2..04c4629 100644
  	pci/atomisp_csi2_bridge.o \
  	pci/atomisp_fops.o \
 diff --git a/drivers/staging/media/atomisp/pci/atomisp_cmd.c b/drivers/staging/media/atomisp/pci/atomisp_cmd.c
-index ae9c4dc..67e5ef6 100644
+index ae9c4dc..32bad1e 100644
 --- a/drivers/staging/media/atomisp/pci/atomisp_cmd.c
 +++ b/drivers/staging/media/atomisp/pci/atomisp_cmd.c
 @@ -25,6 +25,7 @@
@@ -2304,7 +2304,7 @@ index ae9c4dc..67e5ef6 100644
  #include "atomisp_fops.h"
  #include "atomisp_internal.h"
  #include "atomisp_ioctl.h"
-@@ -75,8 +76,21 @@ struct camera_mipi_info *atomisp_to_sensor_mipi_info(struct v4l2_subdev *sd)
+@@ -75,13 +76,28 @@ struct camera_mipi_info *atomisp_to_sensor_mipi_info(struct v4l2_subdev *sd)
   */
  struct atomisp_video_pipe *atomisp_to_video_pipe(struct video_device *dev)
  {
@@ -2328,7 +2328,15 @@ index ae9c4dc..67e5ef6 100644
  }
  
  static unsigned short atomisp_get_sensor_fps(struct atomisp_sub_device *asd)
-@@ -300,39 +314,37 @@ static void clear_isp_irq(enum hrt_isp_css_irq irq)
+ {
+-	struct v4l2_subdev_frame_interval fi = { 0 };
++	struct v4l2_subdev_frame_interval fi = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
+ 	struct atomisp_device *isp = asd->isp;
+ 
+ 	unsigned short fps = 0;
+@@ -300,39 +316,37 @@ static void clear_isp_irq(enum hrt_isp_css_irq irq)
  
  void atomisp_msi_irq_init(struct atomisp_device *isp)
  {
@@ -2378,7 +2386,7 @@ index ae9c4dc..67e5ef6 100644
  }
  
  static void atomisp_sof_event(struct atomisp_sub_device *asd)
-@@ -423,12 +435,11 @@ static void print_csi_rx_errors(enum mipi_port_id port,
+@@ -423,12 +437,11 @@ static void print_csi_rx_errors(enum mipi_port_id port,
  /* Clear irq reg */
  static void clear_irq_reg(struct atomisp_device *isp)
  {
@@ -2393,7 +2401,7 @@ index ae9c4dc..67e5ef6 100644
  }
  
  /* interrupt handling function*/
-@@ -582,7 +593,7 @@ void atomisp_buffer_done(struct ia_css_frame *frame, enum vb2_buffer_state state
+@@ -582,7 +595,7 @@ void atomisp_buffer_done(struct ia_css_frame *frame, enum vb2_buffer_state state
  
  	frame->vb.vb2_buf.timestamp = ktime_get_ns();
  	frame->vb.field = pipe->pix.field;
@@ -2402,7 +2410,7 @@ index ae9c4dc..67e5ef6 100644
  	list_del(&frame->queue);
  	if (state == VB2_BUF_STATE_DONE)
  		vb2_set_plane_payload(&frame->vb.vb2_buf, 0, pipe->pix.sizeimage);
-@@ -803,6 +814,7 @@ void atomisp_buf_done(struct atomisp_sub_device *asd, int error,
+@@ -803,6 +816,7 @@ void atomisp_buf_done(struct atomisp_sub_device *asd, int error,
  
  		pipe->frame_config_id[i] = frame->isp_config_id;
  
@@ -2410,7 +2418,7 @@ index ae9c4dc..67e5ef6 100644
  		if (asd->params.css_update_params_needed) {
  			atomisp_apply_css_parameters(asd,
  						     &asd->params.css_param);
-@@ -865,7 +877,6 @@ void atomisp_assert_recovery_work(struct work_struct *work)
+@@ -865,7 +879,6 @@ void atomisp_assert_recovery_work(struct work_struct *work)
  {
  	struct atomisp_device *isp = container_of(work, struct atomisp_device,
  						  assert_recovery_work);
@@ -2418,7 +2426,7 @@ index ae9c4dc..67e5ef6 100644
  	unsigned long flags;
  	int ret;
  
-@@ -901,7 +912,7 @@ void atomisp_assert_recovery_work(struct work_struct *work)
+@@ -901,7 +914,7 @@ void atomisp_assert_recovery_work(struct work_struct *work)
  	clear_isp_irq(hrt_isp_css_irq_sp);
  
  	/* Set the SRSE to 3 before resetting */
@@ -2427,7 +2435,7 @@ index ae9c4dc..67e5ef6 100644
  			       isp->saved_regs.i_control | MRFLD_PCI_I_CONTROL_SRSE_RESET_MASK);
  
  	/* reset ISP and restore its state */
-@@ -3543,7 +3554,7 @@ static void atomisp_fill_pix_format(struct v4l2_pix_format *f,
+@@ -3543,7 +3556,7 @@ static void atomisp_fill_pix_format(struct v4l2_pix_format *f,
  	else
  		f->bytesperline = bytes;
  
@@ -2436,7 +2444,7 @@ index ae9c4dc..67e5ef6 100644
  
  	if (f->field == V4L2_FIELD_ANY)
  		f->field = V4L2_FIELD_NONE;
-@@ -3894,7 +3905,7 @@ static inline int atomisp_set_sensor_mipi_to_isp(
+@@ -3894,7 +3907,7 @@ static inline int atomisp_set_sensor_mipi_to_isp(
      enum atomisp_input_stream_id stream_id,
      struct camera_mipi_info *mipi_info)
  {
@@ -2445,7 +2453,7 @@ index ae9c4dc..67e5ef6 100644
  	struct atomisp_device *isp = asd->isp;
  	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
  	const struct atomisp_in_fmt_conv *fc;
-@@ -3903,9 +3914,9 @@ static inline int atomisp_set_sensor_mipi_to_isp(
+@@ -3903,9 +3916,9 @@ static inline int atomisp_set_sensor_mipi_to_isp(
  	enum atomisp_input_format metadata_format = ATOMISP_INPUT_FORMAT_EMBEDDED;
  	u32 mipi_port, metadata_width = 0, metadata_height = 0;
  
@@ -2744,7 +2752,7 @@ index 5a69580..fe5b1fd 100644
  	struct atomisp_regs saved_regs;
  	struct atomisp_css_env css_env;
 diff --git a/drivers/staging/media/atomisp/pci/atomisp_ioctl.c b/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
-index 2907ef2..5798e3e 100644
+index 2907ef2..880f85e 100644
 --- a/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
 +++ b/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
 @@ -9,16 +9,19 @@
@@ -3272,7 +3280,18 @@ index 2907ef2..5798e3e 100644
  				      isp->saved_regs.csi_control | MRFLD_PCI_CSI_CONTROL_CSI_READY);
  	}
  
-@@ -1354,11 +1623,15 @@ static int atomisp_s_parm(struct file *file, void *fh,
+@@ -1319,7 +1588,9 @@ static int atomisp_s_parm(struct file *file, void *fh,
+ 	asd->high_speed_mode = false;
+ 	switch (parm->parm.capture.capturemode) {
+ 	case CI_MODE_NONE: {
+-		struct v4l2_subdev_frame_interval fi = {0};
++		struct v4l2_subdev_frame_interval fi = {
++			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++		};
+ 
+ 		fi.interval = parm->parm.capture.timeperframe;
+ 
+@@ -1354,11 +1625,15 @@ static int atomisp_s_parm(struct file *file, void *fh,
  	return rval == -ENOIOCTLCMD ? 0 : rval;
  }
  
