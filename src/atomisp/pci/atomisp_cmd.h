@@ -227,8 +227,8 @@ int atomisp_compare_grid(struct atomisp_sub_device *asd,
 			 struct atomisp_grid_info *atomgrid);
 
 /* Get sensor padding values for the non padded width x height resolution */
-void atomisp_get_padding(struct atomisp_device *isp, u32 width, u32 height,
-			 u32 *padding_w, u32 *padding_h);
+void atomisp_get_padding(struct atomisp_device *isp, unsigned int input_idx,
+			 u32 width, u32 height, u32 *padding_w, u32 *padding_h);
 
 /* Set sensor power (no-op if already on/off) */
 int atomisp_s_sensor_power(struct atomisp_device *isp, unsigned int input, bool on);
@@ -240,7 +240,8 @@ int atomisp_select_input(struct atomisp_device *isp, unsigned int input);
 void atomisp_setup_input_links(struct atomisp_device *isp);
 
 /* This function looks up the closest available resolution. */
-int atomisp_try_fmt(struct atomisp_device *isp, struct v4l2_pix_format *f,
+int atomisp_try_fmt(struct atomisp_device *isp, unsigned int input_idx,
+		    struct v4l2_pix_format *f,
 		    const struct atomisp_format_bridge **fmt_ret,
 		    const struct atomisp_format_bridge **snr_fmt_ret);
 

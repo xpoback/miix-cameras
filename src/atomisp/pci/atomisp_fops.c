@@ -492,12 +492,14 @@ static int atomisp_open(struct file *file)
 	}
 
 	/*
-	 * atomisp does not allow multiple open
+	 * Programs look for cameras while another one is in use, so allow
+	 * opening the nodes more than once. The ISP is already powered on then
+	 * and only the owner of the buffer queue can stream.
 	 */
 	if (pipe->users) {
-		dev_dbg(isp->dev, "video node already opened\n");
-		ret = -EBUSY;
-		goto error;
+		pipe->users++;
+		mutex_unlock(&isp->mutex);
+		return 0;
 	}
 
 	/* runtime power management, turn on ISP */
@@ -545,9 +547,15 @@ static int atomisp_release(struct file *file)
 
 	mutex_lock(&isp->mutex);
 
-	pipe->users--;
+	/* The statistics buffers belong to the buffers of the queue. */
+	if (!vb2_is_busy(&pipe->vb_queue))
+		atomisp_css_free_stat_buffers(asd);
 
-	atomisp_css_free_stat_buffers(asd);
+	if (--pipe->users) {
+		mutex_unlock(&isp->mutex);
+		return 0;
+	}
+
 	atomisp_free_internal_buffers(asd);
 
 	atomisp_s_sensor_power(isp, asd->input_curr, 0);

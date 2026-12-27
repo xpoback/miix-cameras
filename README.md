@@ -51,7 +51,7 @@ miix-camera show front
 
 `miix-camera` alone lists all commands: `show`, `record`, `photo`, `rate`, `check`. The start menu has "Front Camera" and "Back Camera". Other programs, such as Firefox, list the cameras by name.
 
-One camera can be open at a time. A second program gets "Device or resource busy".
+One camera can run at a time. A second program can open the cameras and read their formats, but gets "Device or resource busy" when it changes settings or starts a camera.
 
 ## Setting up the tablet from scratch
 
