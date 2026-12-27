@@ -3575,10 +3575,10 @@ static void atomisp_fill_pix_format(struct v4l2_pix_format *f,
 }
 
 /* Get sensor padding values for the non padded width x height resolution */
-void atomisp_get_padding(struct atomisp_device *isp, u32 width, u32 height,
-			 u32 *padding_w, u32 *padding_h)
+void atomisp_get_padding(struct atomisp_device *isp, unsigned int input_idx,
+			 u32 width, u32 height, u32 *padding_w, u32 *padding_h)
 {
-	struct atomisp_input_subdev *input = &isp->inputs[isp->asd.input_curr];
+	struct atomisp_input_subdev *input = &isp->inputs[input_idx];
 	struct v4l2_rect native_rect = input->native_rect;
 	const struct atomisp_in_fmt_conv *fc = NULL;
 	u32 min_pad_w = ISP2400_MIN_PAD_W;
@@ -3609,7 +3609,10 @@ void atomisp_get_padding(struct atomisp_device *isp, u32 width, u32 height,
 
 	sink = atomisp_subdev_get_ffmt(&isp->asd.subdev, NULL, V4L2_SUBDEV_FORMAT_ACTIVE,
 				       ATOMISP_SUBDEV_PAD_SINK);
-	if (sink)
+	/* The sink format is that of the selected sensor. */
+	if (input_idx != isp->asd.input_curr)
+		fc = atomisp_find_in_fmt_conv(input->code);
+	else if (sink)
 		fc = atomisp_find_in_fmt_conv(sink->code);
 	if (!fc) {
 		dev_warn(isp->dev, "%s: Could not get sensor format\n", __func__);
@@ -3704,10 +3707,11 @@ void atomisp_setup_input_links(struct atomisp_device *isp)
 }
 
 static int atomisp_set_sensor_crop_and_fmt(struct atomisp_device *isp,
+					   unsigned int input_idx,
 					   struct v4l2_mbus_framefmt *ffmt,
 					   int which)
 {
-	struct atomisp_input_subdev *input = &isp->inputs[isp->asd.input_curr];
+	struct atomisp_input_subdev *input = &isp->inputs[input_idx];
 	struct v4l2_subdev_selection sel = {
 		.which = which,
 		.target = V4L2_SEL_TGT_CROP,
@@ -3730,7 +3734,7 @@ static int atomisp_set_sensor_crop_and_fmt(struct atomisp_device *isp,
 	 * sensor drivers the s_power op is a no-op).
 	 */
 	if (which == V4L2_SUBDEV_FORMAT_ACTIVE) {
-		ret = atomisp_s_sensor_power(isp, isp->asd.input_curr, 1);
+		ret = atomisp_s_sensor_power(isp, input_idx, 1);
 		if (ret)
 			return ret;
 	}
@@ -3805,7 +3809,8 @@ set_fmt:
 }
 
 /* This function looks up the closest available resolution. */
-int atomisp_try_fmt(struct atomisp_device *isp, struct v4l2_pix_format *f,
+int atomisp_try_fmt(struct atomisp_device *isp, unsigned int input_idx,
+		    struct v4l2_pix_format *f,
 		    const struct atomisp_format_bridge **fmt_ret,
 		    const struct atomisp_format_bridge **snr_fmt_ret)
 {
@@ -3839,14 +3844,14 @@ int atomisp_try_fmt(struct atomisp_device *isp, struct v4l2_pix_format *f,
 	 * resolution + padding. Add padding here and remove it again after
 	 * the set_fmt call, like atomisp_set_fmt_to_snr() does.
 	 */
-	atomisp_get_padding(isp, f->width, f->height, &padding_w, &padding_h);
+	atomisp_get_padding(isp, input_idx, f->width, f->height, &padding_w, &padding_h);
 	v4l2_fill_mbus_format(&ffmt, f, fmt->mbus_code);
 	ffmt.width += padding_w;
 	ffmt.height += padding_h;
 
 	dev_dbg(isp->dev, "try_mbus_fmt: try %ux%u\n", ffmt.width, ffmt.height);
 
-	ret = atomisp_set_sensor_crop_and_fmt(isp, &ffmt, V4L2_SUBDEV_FORMAT_TRY);
+	ret = atomisp_set_sensor_crop_and_fmt(isp, input_idx, &ffmt, V4L2_SUBDEV_FORMAT_TRY);
 	if (ret)
 		return ret;
 
@@ -4291,7 +4296,7 @@ static int atomisp_set_fmt_to_snr(struct video_device *vdev, const struct v4l2_p
 
 	/* Disable dvs if resolution can't be supported by sensor */
 	if (asd->params.video_dis_en && asd->run_mode->val == ATOMISP_RUN_MODE_VIDEO) {
-		ret = atomisp_set_sensor_crop_and_fmt(isp, &ffmt, V4L2_SUBDEV_FORMAT_TRY);
+		ret = atomisp_set_sensor_crop_and_fmt(isp, asd->input_curr, &ffmt, V4L2_SUBDEV_FORMAT_TRY);
 		if (ret)
 			return ret;
 
@@ -4309,7 +4314,7 @@ static int atomisp_set_fmt_to_snr(struct video_device *vdev, const struct v4l2_p
 		}
 	}
 
-	ret = atomisp_set_sensor_crop_and_fmt(isp, &ffmt, V4L2_SUBDEV_FORMAT_ACTIVE);
+	ret = atomisp_set_sensor_crop_and_fmt(isp, asd->input_curr, &ffmt, V4L2_SUBDEV_FORMAT_ACTIVE);
 	if (ret)
 		return ret;
 
@@ -4358,7 +4363,7 @@ int atomisp_set_fmt(struct video_device *vdev, struct v4l2_format *f)
 		f->fmt.pix.width, f->fmt.pix.height, f->fmt.pix.bytesperline);
 
 	/* Ensure that the resolution is equal or below the maximum supported */
-	ret = atomisp_try_fmt(isp, &f->fmt.pix, &format_bridge, &snr_format_bridge);
+	ret = atomisp_try_fmt(isp, asd->input_curr, &f->fmt.pix, &format_bridge, &snr_format_bridge);
 	if (ret)
 		return ret;
 
@@ -4376,7 +4381,7 @@ int atomisp_set_fmt(struct video_device *vdev, struct v4l2_format *f)
 				ATOMISP_SUBDEV_PAD_SOURCE, &isp_source_fmt);
 
 	if (atomisp_subdev_format_conversion(asd)) {
-		atomisp_get_padding(isp, f->fmt.pix.width, f->fmt.pix.height,
+		atomisp_get_padding(isp, asd->input_curr, f->fmt.pix.width, f->fmt.pix.height,
 				    &asd->sink_pad_padding_w, &asd->sink_pad_padding_h);
 	} else {
 		asd->sink_pad_padding_w = 0;

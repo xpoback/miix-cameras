@@ -351,11 +351,46 @@ int atomisp_pipe_check(struct atomisp_video_pipe *pipe, bool settings_change)
 		return -EIO;
 
 	if (settings_change && vb2_is_busy(&pipe->vb_queue)) {
-		dev_err(pipe->isp->dev, "Set fmt/input IOCTL while streaming\n");
+		dev_dbg(pipe->isp->dev, "Set fmt/input IOCTL while streaming\n");
 		return -EBUSY;
 	}
 
 	return 0;
+}
+
+/*
+ * All cameras share one pipe. Switch it to the camera of this video device
+ * before changing settings, unless somebody else is using it.
+ */
+static int atomisp_claim_pipe(struct file *file)
+{
+	struct video_device *vdev = video_devdata(file);
+	struct atomisp_device *isp = video_get_drvdata(vdev);
+	struct atomisp_video_pipe *pipe = atomisp_to_video_pipe(vdev);
+	unsigned int input = atomisp_vdev_to_input(vdev);
+	struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
+	int ret;
+
+	lockdep_assert_held(&isp->mutex);
+
+	if (vb2_queue_is_busy(&pipe->vb_queue, file))
+		return -EBUSY;
+
+	if (input == isp->asd.input_curr)
+		return 0;
+
+	if (vb2_is_busy(&pipe->vb_queue))
+		return -EBUSY;
+
+	mutex_lock(&isp->media_dev.graph_mutex);
+	ret = atomisp_select_input(isp, input);
+	mutex_unlock(&isp->media_dev.graph_mutex);
+	if (ret || !pipe->pix.sizeimage)
+		return ret;
+
+	/* The format was set for the other camera, apply it to this one. */
+	f.fmt.pix = pipe->pix;
+	return atomisp_set_fmt(vdev, &f);
 }
 
 /*
@@ -416,6 +451,11 @@ static int atomisp_s_fmt_cap(struct file *file, void *fh,
 			     struct v4l2_format *f)
 {
 	struct video_device *vdev = video_devdata(file);
+	int ret;
+
+	ret = atomisp_claim_pipe(file);
+	if (ret)
+		return ret;
 
 	return atomisp_set_fmt(vdev, f);
 }
@@ -433,6 +473,7 @@ static int atomisp_s_input(struct file *file, void *fh, unsigned int input)
  * userspace a list of sizes to choice from.
  */
 static int atomisp_enum_framesizes_crop_inner(struct atomisp_device *isp,
+					      unsigned int input_idx,
 					      struct v4l2_frmsizeenum *fsize,
 					      const struct v4l2_rect *active,
 					      const struct v4l2_rect *native,
@@ -455,7 +496,7 @@ static int atomisp_enum_framesizes_crop_inner(struct atomisp_device *isp,
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(frame_sizes); i++) {
-		atomisp_get_padding(isp, frame_sizes[i].width, frame_sizes[i].height,
+		atomisp_get_padding(isp, input_idx, frame_sizes[i].width, frame_sizes[i].height,
 				    &padding_w, &padding_h);
 
 		if ((frame_sizes[i].width + padding_w) > native->width ||
@@ -483,14 +524,15 @@ static int atomisp_enum_framesizes_crop_inner(struct atomisp_device *isp,
 }
 
 static int atomisp_enum_framesizes_crop(struct atomisp_device *isp,
+					unsigned int input_idx,
 					struct v4l2_frmsizeenum *fsize)
 {
-	struct atomisp_input_subdev *input = &isp->inputs[isp->asd.input_curr];
+	struct atomisp_input_subdev *input = &isp->inputs[input_idx];
 	struct v4l2_rect active = input->active_rect;
 	struct v4l2_rect native = input->native_rect;
 	int ret, valid_sizes = 0;
 
-	ret = atomisp_enum_framesizes_crop_inner(isp, fsize, &active, &native, &valid_sizes);
+	ret = atomisp_enum_framesizes_crop_inner(isp, input_idx, fsize, &active, &native, &valid_sizes);
 	if (ret == 0)
 		return 0;
 
@@ -502,7 +544,7 @@ static int atomisp_enum_framesizes_crop(struct atomisp_device *isp,
 	native.width /= 2;
 	native.height /= 2;
 
-	return atomisp_enum_framesizes_crop_inner(isp, fsize, &active, &native, &valid_sizes);
+	return atomisp_enum_framesizes_crop_inner(isp, input_idx, fsize, &active, &native, &valid_sizes);
 }
 
 static int atomisp_enum_framesizes(struct file *file, void *priv,
@@ -510,8 +552,7 @@ static int atomisp_enum_framesizes(struct file *file, void *priv,
 {
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_device *isp = video_get_drvdata(vdev);
-	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
-	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
+	struct atomisp_input_subdev *input = &isp->inputs[atomisp_vdev_to_input(vdev)];
 	struct v4l2_subdev_frame_size_enum fse = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		.code = input->code,
@@ -524,7 +565,7 @@ static int atomisp_enum_framesizes(struct file *file, void *priv,
 		return -EINVAL;
 
 	if (input->crop_support)
-		return atomisp_enum_framesizes_crop(isp, fsize);
+		return atomisp_enum_framesizes_crop(isp, atomisp_vdev_to_input(vdev), fsize);
 
 	/*
 	 * Many applications expect lines without padding, skip sizes for which
@@ -556,8 +597,7 @@ static int atomisp_enum_frameintervals(struct file *file, void *priv,
 {
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_device *isp = video_get_drvdata(vdev);
-	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
-	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
+	struct atomisp_input_subdev *input = &isp->inputs[atomisp_vdev_to_input(vdev)];
 	struct v4l2_subdev_frame_interval_enum fie = {
 		.code = input->code,
 		.index = fival->index,
@@ -590,8 +630,7 @@ static int atomisp_enum_fmt_cap(struct file *file, void *fh,
 {
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_device *isp = video_get_drvdata(vdev);
-	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
-	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
+	struct atomisp_input_subdev *input = &isp->inputs[atomisp_vdev_to_input(vdev)];
 	struct v4l2_subdev_mbus_code_enum code = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 	};
@@ -645,7 +684,7 @@ static int atomisp_try_fmt_cap(struct file *file, void *fh,
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_device *isp = video_get_drvdata(vdev);
 
-	return atomisp_try_fmt(isp, &f->fmt.pix, NULL, NULL);
+	return atomisp_try_fmt(isp, atomisp_vdev_to_input(vdev), &f->fmt.pix, NULL, NULL);
 }
 
 static int atomisp_g_fmt_cap(struct file *file, void *fh,
@@ -778,6 +817,22 @@ error:
  * Once this is fixed these wrappers can be removed, replacing them with direct
  * calls to vb2_ioctl_[d]qbuf().
  */
+static int atomisp_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *p)
+{
+	struct atomisp_device *isp = video_get_drvdata(video_devdata(file));
+	int ret = 0;
+
+	/* This ioctl is called with the lock of the queue instead of isp->mutex. */
+	mutex_lock(&isp->mutex);
+	if (p->count)
+		ret = atomisp_claim_pipe(file);
+	mutex_unlock(&isp->mutex);
+	if (ret)
+		return ret;
+
+	return vb2_ioctl_reqbufs(file, fh, p);
+}
+
 static int atomisp_qbuf_wrapper(struct file *file, void *fh, struct v4l2_buffer *buf)
 {
 	struct video_device *vdev = video_devdata(file);
@@ -1585,6 +1640,10 @@ static int atomisp_s_parm(struct file *file, void *fh,
 		return -EINVAL;
 	}
 
+	rval = atomisp_claim_pipe(file);
+	if (rval)
+		return rval;
+
 	asd->high_speed_mode = false;
 	switch (parm->parm.capture.capturemode) {
 	case CI_MODE_NONE: {
@@ -1841,7 +1900,7 @@ const struct v4l2_ioctl_ops atomisp_ioctl_ops = {
 	.vidioc_try_fmt_vid_cap = atomisp_try_fmt_cap,
 	.vidioc_g_fmt_vid_cap = atomisp_g_fmt_cap,
 	.vidioc_s_fmt_vid_cap = atomisp_s_fmt_cap,
-	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_reqbufs = atomisp_reqbufs,
 	.vidioc_querybuf = vb2_ioctl_querybuf,
 	.vidioc_qbuf = atomisp_qbuf_wrapper,
 	.vidioc_dqbuf = atomisp_dqbuf_wrapper,

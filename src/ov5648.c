@@ -2612,7 +2612,8 @@ static int ov5648_set_fmt(struct v4l2_subdev *subdev,
 
 	mutex_lock(&sensor->mutex);
 
-	if (sensor->state.streaming) {
+	if (sensor->state.streaming &&
+	    format->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 		ret = -EBUSY;
 		goto complete;
 	}
