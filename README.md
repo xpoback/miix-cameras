@@ -95,6 +95,7 @@ Removal: `sudo apt remove miix300-cameras`, then restart.
 | `debian/`, `build-deb.sh`, `dist/` | Package scripts and the finished package |
 | `docs/` | [How the drivers work](docs/how-it-works.md), [hardware facts](docs/hardware.md) |
 | `tests/` | Test scripts, each with a usage line |
+| `kernel-6.12/` | The same drivers for Linux 6.12, Debian 13 |
 | `kernel-6.18/` | The same drivers as a patch for Linux 6.18.71 |
 
 ## Origin and license
