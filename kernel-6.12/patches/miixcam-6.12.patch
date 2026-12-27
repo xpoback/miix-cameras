@@ -1,0 +1,464 @@
+diff -ruN a/atomisp/include/linux/atomisp_platform.h b/atomisp/include/linux/atomisp_platform.h
+--- a/atomisp/include/linux/atomisp_platform.h
++++ b/atomisp/include/linux/atomisp_platform.h
+@@ -165,16 +165,17 @@
+ void atomisp_unregister_subdev(struct v4l2_subdev *subdev);
+ 
+ /* API from old platform_camera.h, new CPUID implementation */
+-#define __IS_SOC(x) (boot_cpu_data.x86 == 6 && boot_cpu_data.x86_model == INTEL_FAM6_##x)
+-#define __IS_SOCS(x, y) (__IS_SOC(x) || __IS_SOC(y))
++#define __IS_SOC(x) (boot_cpu_data.x86_vfm == x)
++#define __IS_SOCS(x, y) (boot_cpu_data.x86_vfm == x || boot_cpu_data.x86_vfm == y)
+ 
+-#define IS_MFLD	__IS_SOC(ATOM_SALTWELL_MID)
+-#define IS_BYT	__IS_SOC(ATOM_SILVERMONT)
+-#define IS_CHT	__IS_SOC(ATOM_AIRMONT)
+-#define IS_MRFD	__IS_SOC(ATOM_SILVERMONT_MID)
+-#define IS_MOFD	__IS_SOC(ATOM_AIRMONT_MID)
++#define IS_MFLD	__IS_SOC(INTEL_ATOM_SALTWELL_MID)
++#define IS_BYT	__IS_SOC(INTEL_ATOM_SILVERMONT)
++#define IS_CHT	__IS_SOC(INTEL_ATOM_AIRMONT)
++#define IS_MRFD	__IS_SOC(INTEL_ATOM_SILVERMONT_MID)
++#define IS_MOFD	__IS_SOC(INTEL_ATOM_AIRMONT_MID)
+ 
+ /* Both CHT and MOFD come with ISP2401 */
+-#define IS_ISP2401 __IS_SOCS(ATOM_AIRMONT, ATOM_AIRMONT_MID)
++#define IS_ISP2401 __IS_SOCS(INTEL_ATOM_AIRMONT, \
++			     INTEL_ATOM_AIRMONT_MID)
+ 
+ #endif /* ATOMISP_PLATFORM_H_ */
+diff -ruN a/atomisp/Makefile b/atomisp/Makefile
+--- a/atomisp/Makefile
++++ b/atomisp/Makefile
+@@ -296,4 +296,4 @@
+ #DEFINES += -DPUNIT_CAMERA_BUSY
+ #DEFINES += -DUSE_KMEM_CACHE
+ 
+-ccflags-y += -I$(src)/../include -include $(src)/../include/miixcam-compat.h -DCONFIG_IPU_BRIDGE_MODULE=1 $(INCLUDES) $(DEFINES) -fno-common
++ccflags-y += -I$(src)/../include -include $(src)/../include/miixcam-compat.h $(INCLUDES) $(DEFINES) -fno-common
+diff -ruN a/atomisp/pci/atomisp_cmd.c b/atomisp/pci/atomisp_cmd.c
+--- a/atomisp/pci/atomisp_cmd.c
++++ b/atomisp/pci/atomisp_cmd.c
+@@ -95,14 +95,16 @@
+ 
+ static unsigned short atomisp_get_sensor_fps(struct atomisp_sub_device *asd)
+ {
+-	struct v4l2_subdev_frame_interval fi = { 0 };
++	struct v4l2_subdev_frame_interval fi = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
+ 	struct atomisp_device *isp = asd->isp;
+ 
+ 	unsigned short fps = 0;
+ 	int ret;
+ 
+-	ret = v4l2_subdev_call(isp->inputs[asd->input_curr].sensor,
+-			       video, g_frame_interval, &fi);
++	ret = v4l2_subdev_call_state_active(isp->inputs[asd->input_curr].sensor,
++					    pad, get_frame_interval, &fi);
+ 
+ 	if (!ret && fi.interval.numerator)
+ 		fps = fi.interval.denominator / fi.interval.numerator;
+diff -ruN a/atomisp/pci/atomisp_csi2_bridge.c b/atomisp/pci/atomisp_csi2_bridge.c
+--- a/atomisp/pci/atomisp_csi2_bridge.c
++++ b/atomisp/pci/atomisp_csi2_bridge.c
+@@ -587,7 +587,7 @@
+ {
+ 	int i, mipi_port, ret;
+ 
+-	v4l2_async_nf_init(&isp->notifier);
++	v4l2_async_nf_init(&isp->notifier, &isp->v4l2_dev);
+ 	isp->notifier.ops = &atomisp_async_ops;
+ 
+ 	for (i = 0; i < ATOMISP_CAMERA_NR_PORTS; i++) {
+diff -ruN a/atomisp/pci/atomisp_ioctl.c b/atomisp/pci/atomisp_ioctl.c
+--- a/atomisp/pci/atomisp_ioctl.c
++++ b/atomisp/pci/atomisp_ioctl.c
+@@ -784,7 +784,7 @@
+ 	struct atomisp_device *isp = video_get_drvdata(vdev);
+ 	struct atomisp_video_pipe *pipe = atomisp_to_video_pipe(vdev);
+ 
+-	if (buf->index >= vdev->queue->num_buffers)
++	if (buf->index >= vb2_get_num_buffers(vdev->queue))
+ 		return -EINVAL;
+ 
+ 	if (buf->reserved2 & ATOMISP_BUFFER_HAS_PER_FRAME_SETTING) {
+@@ -1588,12 +1588,14 @@
+ 	asd->high_speed_mode = false;
+ 	switch (parm->parm.capture.capturemode) {
+ 	case CI_MODE_NONE: {
+-		struct v4l2_subdev_frame_interval fi = {0};
++		struct v4l2_subdev_frame_interval fi = {
++			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++		};
+ 
+ 		fi.interval = parm->parm.capture.timeperframe;
+ 
+-		rval = v4l2_subdev_call(isp->inputs[asd->input_curr].csi_remote_source,
+-					video, s_frame_interval, &fi);
++		rval = v4l2_subdev_call_state_active(isp->inputs[asd->input_curr].csi_remote_source,
++						     pad, set_frame_interval, &fi);
+ 		if (!rval)
+ 			parm->parm.capture.timeperframe = fi.interval;
+ 
+diff -ruN a/atomisp/pci/atomisp_v4l2.c b/atomisp/pci/atomisp_v4l2.c
+--- a/atomisp/pci/atomisp_v4l2.c
++++ b/atomisp/pci/atomisp_v4l2.c
+@@ -1351,7 +1351,7 @@
+ 
+ 	atomisp_pm_init(isp);
+ 
+-	err = v4l2_async_nf_register(&isp->v4l2_dev, &isp->notifier);
++	err = v4l2_async_nf_register(&isp->notifier);
+ 	if (err) {
+ 		dev_err(isp->dev, "failed to register async notifier : %d\n", err);
+ 		goto error_unload_firmware;
+@@ -1708,7 +1708,7 @@
+ 	return err;
+ }
+ 
+-static int atomisp_gfx_remove(struct platform_device *platdev)
++static void atomisp_gfx_remove(struct platform_device *platdev)
+ {
+ 	struct atomisp_device *isp = platform_get_drvdata(platdev);
+ 
+@@ -1723,7 +1723,6 @@
+ 	pm_runtime_set_suspended(isp->dev);
+ 	pm_runtime_put_noidle(isp->dev);
+ 	atomisp_gfx_display_power(isp, false);
+-	return 0;
+ }
+ 
+ static struct platform_driver atomisp_gfx_driver = {
+diff -ruN a/hm2056.c b/hm2056.c
+--- a/hm2056.c
++++ b/hm2056.c
+@@ -80,7 +80,6 @@
+ 	struct gpio_desc *reset;
+ 	struct gpio_desc *powerdown;
+ 	const struct hm2056_mode *mode;
+-	bool streaming;
+ 
+ 	struct v4l2_ctrl_handler handler;
+ 	/* Auto exposure cluster */
+@@ -515,7 +514,7 @@
+ 	const struct hm2056_mode *mode;
+ 
+ 	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+-	    to_hm2056(sd)->streaming)
++	    v4l2_subdev_is_streaming(sd))
+ 		return -EBUSY;
+ 
+ 	mode = v4l2_find_nearest_size(hm2056_modes, ARRAY_SIZE(hm2056_modes),
+@@ -602,6 +601,7 @@
+ }
+ 
+ static int hm2056_get_frame_interval(struct v4l2_subdev *sd,
++				     struct v4l2_subdev_state *state,
+ 				     struct v4l2_subdev_frame_interval *fi)
+ {
+ 	struct hm2056 *sensor = to_hm2056(sd);
+@@ -638,7 +638,9 @@
+ 	return 0;
+ }
+ 
+-static int hm2056_enable_stream(struct v4l2_subdev *sd)
++static int hm2056_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
+ {
+ 	struct hm2056 *sensor = to_hm2056(sd);
+ 	const struct hm2056_mode *mode = sensor->mode;
+@@ -677,7 +679,9 @@
+ 	return ret;
+ }
+ 
+-static int hm2056_disable_stream(struct v4l2_subdev *sd)
++static int hm2056_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
+ {
+ 	struct hm2056 *sensor = to_hm2056(sd);
+ 	int ret;
+@@ -692,45 +696,20 @@
+ 	return ret;
+ }
+ 
+-static int hm2056_s_stream(struct v4l2_subdev *sd, int enable)
+-{
+-	struct hm2056 *sensor = to_hm2056(sd);
+-	struct v4l2_subdev_state *state;
+-	int ret = 0;
+-
+-	state = v4l2_subdev_lock_and_get_active_state(sd);
+-	if (sensor->streaming != !!enable) {
+-		ret = enable ? hm2056_enable_stream(sd) : hm2056_disable_stream(sd);
+-		if (!ret || !enable)
+-			sensor->streaming = enable;
+-	}
+-	v4l2_subdev_unlock_state(state);
+-
+-	return ret;
+-}
+-
+-static int hm2056_init_state(struct v4l2_subdev *sd,
+-			     struct v4l2_subdev_state *state)
+-{
+-	hm2056_fill_format(&hm2056_modes[0],
+-			   v4l2_subdev_state_get_format(state, 0));
+-
+-	return 0;
+-}
+-
+ static const struct v4l2_subdev_video_ops hm2056_video_ops = {
+-	.s_stream = hm2056_s_stream,
+-	.g_frame_interval = hm2056_get_frame_interval,
++	.s_stream = v4l2_subdev_s_stream_helper,
+ };
+ 
+ static const struct v4l2_subdev_pad_ops hm2056_pad_ops = {
+-	.init_cfg = hm2056_init_state,
+ 	.enum_mbus_code = hm2056_enum_mbus_code,
+ 	.enum_frame_size = hm2056_enum_frame_size,
+ 	.get_fmt = v4l2_subdev_get_fmt,
+ 	.set_fmt = hm2056_set_fmt,
+ 	.get_selection = hm2056_get_selection,
+ 	.enum_frame_interval = hm2056_enum_frame_interval,
++	.get_frame_interval = hm2056_get_frame_interval,
++	.enable_streams = hm2056_enable_streams,
++	.disable_streams = hm2056_disable_streams,
+ };
+ 
+ static const struct v4l2_subdev_ops hm2056_ops = {
+@@ -738,6 +717,19 @@
+ 	.pad = &hm2056_pad_ops,
+ };
+ 
++static int hm2056_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	hm2056_fill_format(&hm2056_modes[0],
++			   v4l2_subdev_state_get_format(state, 0));
++
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops hm2056_internal_ops = {
++	.init_state = hm2056_init_state,
++};
++
+ static int hm2056_init_controls(struct hm2056 *sensor)
+ {
+ 	const struct hm2056_mode *mode = sensor->mode;
+@@ -820,7 +812,7 @@
+ 		.bus_type = V4L2_MBUS_CSI2_DPHY,
+ 	};
+ 	struct fwnode_handle *ep;
+-	unsigned int i, j;
++	unsigned long bitmap;
+ 	u32 mclk;
+ 	int ret;
+ 
+@@ -856,13 +848,10 @@
+ 		goto out_free;
+ 	}
+ 
+-	ret = -ENOENT;
+-	for (i = 0; i < bus_cfg.nr_of_link_frequencies; i++)
+-		for (j = 0; j < ARRAY_SIZE(hm2056_link_freqs); j++)
+-			if (bus_cfg.link_frequencies[i] == hm2056_link_freqs[j])
+-				ret = 0;
+-	if (ret)
+-		dev_err_probe(dev, ret, "no matching link frequency\n");
++	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       hm2056_link_freqs,
++				       ARRAY_SIZE(hm2056_link_freqs), &bitmap);
+ 
+ out_free:
+ 	v4l2_fwnode_endpoint_free(&bus_cfg);
+@@ -922,6 +911,7 @@
+ 		return PTR_ERR(sensor->regmap);
+ 
+ 	v4l2_i2c_subdev_init(&sensor->sd, client, &hm2056_ops);
++	sensor->sd.internal_ops = &hm2056_internal_ops;
+ 	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+ 	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
+ 	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
+@@ -1002,7 +992,7 @@
+ 		.pm = pm_sleep_ptr(&hm2056_pm_ops),
+ 		.acpi_match_table = hm2056_acpi_match,
+ 	},
+-	.probe_new = hm2056_probe,
++	.probe = hm2056_probe,
+ 	.remove = hm2056_remove,
+ };
+ module_i2c_driver(hm2056_driver);
+diff -ruN a/include/miixcam-compat.h b/include/miixcam-compat.h
+--- a/include/miixcam-compat.h
++++ b/include/miixcam-compat.h
+@@ -1,41 +1,14 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+-/* Names of newer kernels, expressed with what Linux 6.1 offers. Included in every file. */
++/* Names of newer kernels, expressed with what Linux 6.12 offers. Included in every file. */
+ #ifndef _MIIXCAM_COMPAT_H_
+ #define _MIIXCAM_COMPAT_H_
+ 
+ #ifndef __ASSEMBLY__
+ #include <linux/gfp.h>
+-#include <linux/mm.h>
+-#include <media/v4l2-async.h>
+-#include <media/v4l2-common.h>
+-#include <media/v4l2-subdev.h>
+-
+-static inline void vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
+-{
+-	vma->vm_flags |= flags;
+-}
+ 
++#ifndef alloc_pages_bulk
+ #define alloc_pages_bulk(gfp, nr, pages)	alloc_pages_bulk_array(gfp, nr, pages)
+-
+-#define v4l2_async_connection			v4l2_async_subdev
+-
+-static inline struct v4l2_mbus_framefmt *
+-v4l2_subdev_state_get_format(struct v4l2_subdev_state *state, unsigned int pad)
+-{
+-	return state ? &state->pads[pad].try_fmt : NULL;
+-}
+-
+-static inline struct v4l2_rect *
+-v4l2_subdev_state_get_crop(struct v4l2_subdev_state *state, unsigned int pad)
+-{
+-	return state ? &state->pads[pad].try_crop : NULL;
+-}
+-
+-static inline struct v4l2_rect *
+-v4l2_subdev_state_get_compose(struct v4l2_subdev_state *state, unsigned int pad)
+-{
+-	return state ? &state->pads[pad].try_compose : NULL;
+-}
++#endif
+ 
+ #endif
+ #endif
+diff -ruN a/Kbuild b/Kbuild
+--- a/Kbuild
++++ b/Kbuild
+@@ -1,4 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+-ccflags-y += -I$(src)/include -include $(src)/include/miixcam-compat.h -DCONFIG_IPU_BRIDGE_MODULE=1 -DCONFIG_V4L2_CCI_I2C=1
+-obj-m += intel-gfx-isp.o v4l2-cci.o ipu-bridge.o hm2056.o ov5648.o
++ccflags-y += -I$(src)/include -include $(src)/include/miixcam-compat.h
++obj-m += intel-gfx-isp.o ipu-bridge.o hm2056.o ov5648.o
+ obj-m += atomisp/
+diff -ruN a/ov5648.c b/ov5648.c
+--- a/ov5648.c
++++ b/ov5648.c
+@@ -2090,7 +2090,7 @@
+ 		return -EBUSY;
+ 
+ 	/* State will be configured at next power on otherwise. */
+-	if (pm_runtime_get_if_active(sensor->dev, true) > 0) {
++	if (pm_runtime_get_if_active(sensor->dev) > 0) {
+ 		ret = ov5648_mode_configure(sensor, mode, mbus_code);
+ 		pm_runtime_put(sensor->dev);
+ 		if (ret)
+@@ -2514,37 +2514,8 @@
+ 	return 0;
+ }
+ 
+-static int ov5648_get_frame_interval(struct v4l2_subdev *subdev,
+-				     struct v4l2_subdev_frame_interval *interval)
+-{
+-	struct ov5648_sensor *sensor = ov5648_subdev_sensor(subdev);
+-	const struct ov5648_mode *mode;
+-	int ret = 0;
+-
+-	mutex_lock(&sensor->mutex);
+-
+-	mode = sensor->state.mode;
+-
+-	switch (sensor->state.mbus_code) {
+-	case MEDIA_BUS_FMT_SBGGR8_1X8:
+-		interval->interval = mode->frame_interval[0];
+-		break;
+-	case MEDIA_BUS_FMT_SBGGR10_1X10:
+-		interval->interval = mode->frame_interval[1];
+-		break;
+-	default:
+-		ret = -EINVAL;
+-	}
+-
+-	mutex_unlock(&sensor->mutex);
+-
+-	return ret;
+-}
+-
+ static const struct v4l2_subdev_video_ops ov5648_subdev_video_ops = {
+ 	.s_stream		= ov5648_s_stream,
+-	.g_frame_interval	= ov5648_get_frame_interval,
+-	.s_frame_interval	= ov5648_get_frame_interval,
+ };
+ 
+ /* Subdev Pad Operations */
+@@ -2653,6 +2624,41 @@
+ 	return ret;
+ }
+ 
++static int ov5648_get_frame_interval(struct v4l2_subdev *subdev,
++				     struct v4l2_subdev_state *sd_state,
++				     struct v4l2_subdev_frame_interval *interval)
++{
++	struct ov5648_sensor *sensor = ov5648_subdev_sensor(subdev);
++	const struct ov5648_mode *mode;
++	int ret = 0;
++
++	/*
++	 * FIXME: Implement support for V4L2_SUBDEV_FORMAT_TRY, using the V4L2
++	 * subdev active state API.
++	 */
++	if (interval->which != V4L2_SUBDEV_FORMAT_ACTIVE)
++		return -EINVAL;
++
++	mutex_lock(&sensor->mutex);
++
++	mode = sensor->state.mode;
++
++	switch (sensor->state.mbus_code) {
++	case MEDIA_BUS_FMT_SBGGR8_1X8:
++		interval->interval = mode->frame_interval[0];
++		break;
++	case MEDIA_BUS_FMT_SBGGR10_1X10:
++		interval->interval = mode->frame_interval[1];
++		break;
++	default:
++		ret = -EINVAL;
++	}
++
++	mutex_unlock(&sensor->mutex);
++
++	return ret;
++}
++
+ static int ov5648_enum_frame_size(struct v4l2_subdev *subdev,
+ 				  struct v4l2_subdev_state *sd_state,
+ 				  struct v4l2_subdev_frame_size_enum *size_enum)
+@@ -2719,6 +2725,8 @@
+ 	.enum_mbus_code		= ov5648_enum_mbus_code,
+ 	.get_fmt		= ov5648_get_fmt,
+ 	.set_fmt		= ov5648_set_fmt,
++	.get_frame_interval	= ov5648_get_frame_interval,
++	.set_frame_interval	= ov5648_get_frame_interval,
+ 	.enum_frame_size	= ov5648_enum_frame_size,
+ 	.enum_frame_interval	= ov5648_enum_frame_interval,
+ };
+@@ -3022,7 +3030,7 @@
+ 		.acpi_match_table = ov5648_acpi_match,
+ 		.pm = &ov5648_pm_ops,
+ 	},
+-	.probe_new = ov5648_probe,
++	.probe = ov5648_probe,
+ 	.remove = ov5648_remove,
+ };
+ 
